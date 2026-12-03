@@ -11,6 +11,12 @@
 
 ## Лог сессий
 
+- **2026-12-03 поздний вечер (из сессии `poigraem-backend`, коммитов здесь нет):** репо подключено к ночной смене
+  (`REPOS` в `~/bin/night-shift/night-shift.py`); в ночь 03–04.12 — N-77: тесты чистых функций без браузера
+  (`tools/pure-load.js`, `tools/pure.test.js`) + два бага HD-обложек из фокуса (Battlefield 6 GOTY, Far Cry 5 + New Dawn),
+  способ исправления — развилкой утром, по умолчанию выключено. Перед слиянием — стенд на Windows. Подробности —
+  `poigraem-backend/CLAUDE-VPS.md`, запись 03.12 поздний вечер.
+
 ### 2026-12-03 — серверная папка стала клоном репозитория (сессия шла из каталога `price-lookup`)
 
 - **Сделано.** `/home/ubuntu/content-creator` — теперь клон `enterteinment42/content-creator` (`main`), серверные
