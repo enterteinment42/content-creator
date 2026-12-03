@@ -2058,6 +2058,8 @@ function _hdQueries(title){
 }
 // FORK-1: при включении заменяем обложку отдельного издания только при совпадении игры и издания.
 const _HD_REQUIRE_MATCHING_EDITION=false;
+// FORK-2: при включении принимаем low для Double Pack, если совпали обе игры сборника.
+const _HD_ALLOW_MATCHING_DOUBLE_PACK=false;
 function _hdEdition(title){
   if(typeof title!=='string'||title.includes('+')) return null;
   const name=_hdPlain(_editionAfterTitle(title)).toLowerCase().replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
@@ -2067,9 +2069,23 @@ function _hdEdition(title){
   const edition=/^(?:game of the year|g o t y)$/.test(marker)?'goty':marker;
   return {game,edition};
 }
+function _hdDoublePackMatches(title, matched){
+  if(typeof title!=='string'||!title.includes('+')||typeof matched!=='string') return false;
+  const doublePack=/[\s:]+double\s+pack\s*$/i;
+  if(!doublePack.test(matched)) return false;
+  const games=s=>s.toLowerCase().split('+').map(name=>name.replace(/[\s:]+/g,' ').trim());
+  const requested=games(title.replace(/[\s:]+(?:ultimate|complete)\s+edition\s*$/i,''));
+  const found=games(matched.replace(doublePack,''));
+  return requested.length===2 && found.length===2
+    && requested.every((name,i)=>name && name===found[i]);
+}
 // Отображаемое название сохраняет сведения об издании и играх в сборнике.
-function _hdAcceptCandidate(title, q, j, requireMatchingEdition=_HD_REQUIRE_MATCHING_EDITION){
-  if(!_hdAccept(q,j)) return false;
+function _hdAcceptCandidate(title, q, j,
+    requireMatchingEdition=_HD_REQUIRE_MATCHING_EDITION,
+    allowMatchingDoublePack=_HD_ALLOW_MATCHING_DOUBLE_PACK){
+  const matchingDoublePack=allowMatchingDoublePack && j?.cover && j.confidence==='low'
+    && _hdDoublePackMatches(title,j.matched);
+  if(!matchingDoublePack&&!_hdAccept(q,j)) return false;
   if(!requireMatchingEdition) return true;
   const requested=_hdEdition(title);
   if(!requested) return true;
@@ -2084,7 +2100,7 @@ async function _hdCoverUrl(title){
       const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`);
       const j=await r.json();
       lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
-      if(_hdAcceptCandidate(title,q,j,_HD_REQUIRE_MATCHING_EDITION)){
+      if(_hdAcceptCandidate(title,q,j)){
         jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
         const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
         return `${API}/igdb/img?url=${encodeURIComponent(big)}`;

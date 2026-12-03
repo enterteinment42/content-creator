@@ -188,4 +188,59 @@ for (const edition of ['Ultimate', 'Complete']) {
       matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack',
     }), false);
   });
+
+  test(`FORK-2: Far Cry ${edition} Edition принимает HD совпавшего Double Pack`, () => {
+    const title = pure._displayTitle(`Far Cry 5 + Far Cry New Dawn ${edition} Edition`);
+    const response = { cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack' };
+    for (const query of pure._hdQueries(title)) {
+      assert.equal(pure._hdAcceptCandidate(title, query, response, false, true), true, query);
+    }
+  });
 }
+
+test('FORK-2: сверяет полные названия обеих игр и их порядок', () => {
+  const title = 'Far Cry 5+Far Cry New Dawn: Ultimate Edition';
+  const [, query] = pure._hdQueries(title);
+  const matched = 'far cry 5 + Far Cry: New Dawn Double Pack';
+  const response = { cover, confidence: 'low', matched };
+  assert.equal(pure._hdAcceptCandidate(title, query, response, false, true), true);
+  for (const other of [
+    'Far Cry 5 + Far Cry 6 Double Pack',
+    'Far Cry: New Dawn + Far Cry 5 Double Pack',
+    'Far Cry 5 Far Cry + New Dawn Double Pack',
+    'Far Cry 5 Far Cry: New Dawn Double Pack',
+    'Far Cry 5 + Far Cry: New Dawn + Far Cry 6 Double Pack',
+    'Far Cry 5 + Far Cry: New Dawn DLC Double Pack',
+    'Far Cry 5 + Far Cry: New Dawn Double Pack DLC',
+    'Far Cry 5 + Far Cry: New Dawn Triple Pack',
+    'Far Cry 5 + Far Cry: New Dawn Double Pack Double Pack',
+  ]) {
+    assert.equal(pure._hdAcceptCandidate(title, query, { ...response, matched: other }, false, true), false, other);
+  }
+  assert.equal(pure._hdAcceptCandidate(
+    'Far Cry 5 Far Cry New Dawn', query, response, false, true,
+  ), false);
+  assert.equal(pure._hdAcceptCandidate(
+    'Far Cry 5 + Far Cry New Dawn Collector Edition', query, response, false, true,
+  ), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, cover: null }, false, true), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, matched: null }, false, true), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, confidence: 'medium' }, false, true), false);
+});
+
+test('FORK-1 и FORK-2 управляют приёмом HD независимо', () => {
+  const editionTitle = 'Battlefield 6 Game of the Year Edition';
+  const [, editionQuery] = pure._hdQueries(editionTitle);
+  const editionResponse = { cover, confidence: 'high', matched: 'Battlefield 6' };
+  const bundleTitle = 'Far Cry 5 + Far Cry New Dawn Ultimate Edition';
+  const [, bundleQuery] = pure._hdQueries(bundleTitle);
+  const bundleResponse = { cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack' };
+
+  for (const requireMatchingEdition of [false, true]) {
+    for (const allowMatchingDoublePack of [false, true]) {
+      const settings = [requireMatchingEdition, allowMatchingDoublePack];
+      assert.equal(pure._hdAcceptCandidate(editionTitle, editionQuery, editionResponse, ...settings), !requireMatchingEdition);
+      assert.equal(pure._hdAcceptCandidate(bundleTitle, bundleQuery, bundleResponse, ...settings), allowMatchingDoublePack);
+    }
+  }
+});
