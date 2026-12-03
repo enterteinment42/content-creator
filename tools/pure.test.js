@@ -108,7 +108,7 @@ test('_hdQueries: совпадающие запросы отправляются
   assert.deepEqual(Array.from(pure._hdQueries('Battlefield 6')), ['Battlefield 6']);
 });
 
-test('Коллаж: Battlefield 6 GOTY принимает HD базовой игры', () => {
+test('Коллаж: по умолчанию Battlefield 6 GOTY принимает HD базовой игры', () => {
   const title = pure._displayTitle('Battlefield 6 Game of the Year Edition');
   const queries = Array.from(pure._hdQueries(title));
   assert.deepEqual(queries, [
@@ -124,6 +124,50 @@ test('Коллаж: Battlefield 6 GOTY принимает HD базовой иг
     confidence: 'high',
     matched: 'Battlefield 6',
   }), true);
+});
+
+test('FORK-1: Battlefield 6 GOTY сверяет издание и игру на обеих попытках', () => {
+  const title = pure._displayTitle('Battlefield 6 Game of the Year Edition');
+  for (const query of pure._hdQueries(title)) {
+    for (const matched of [undefined, 'Battlefield 6', 'Battlefield 6 Deluxe Edition', 'Battlefield 5 GOTY']) {
+      assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched }, true), false,
+        `${query} → ${matched}`);
+    }
+    for (const matched of ['Battlefield 6: GOTY Edition', 'Battlefield 6 (G.O.T.Y.)']) {
+      assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched }, true), true,
+        `${query} → ${matched}`);
+    }
+  }
+});
+
+for (const edition of ['Ultimate', 'Deluxe', 'Complete']) {
+  test(`FORK-1: ${edition} Edition требует совпадения издания`, () => {
+    const title = `Game X ${edition} Edition`;
+    const [query] = pure._hdQueries(title);
+    assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X' }, true), false);
+    const matched = `Game X: ${edition} Edition`;
+    assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'low', matched }, true), true);
+    assert.equal(pure._hdAcceptCandidate(title, query, { confidence: 'high', matched }, true), false);
+  });
+}
+
+test('FORK-1: обычный Battlefield 6 сохраняет прежнюю проверку HD', () => {
+  const title = 'Battlefield 6';
+  assert.equal(pure._hdAcceptCandidate(title, title, { cover, confidence: 'high', matched: title }, true), true);
+});
+
+test('FORK-1: учитывает издание в начале названия', () => {
+  const title = 'Deluxe Edition - Game X';
+  const [query] = pure._hdQueries(title);
+  assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X' }, true), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X: Deluxe Edition' }, true), true);
+});
+
+test('FORK-1: отдельная проверка издания не применяется к сборникам', () => {
+  const title = 'Game X + Game Y Ultimate Edition';
+  const [, query] = pure._hdQueries(title);
+  const response = { cover, confidence: 'high', matched: 'Game X + Game Y' };
+  assert.equal(pure._hdAcceptCandidate(title, query, response, true), true);
 });
 
 for (const edition of ['Ultimate', 'Complete']) {

@@ -1899,10 +1899,13 @@ function _imgFail(stage,src,extra){
   _imgFailN++;clearTimeout(_imgFailT);
   _imgFailT=setTimeout(()=>{showToast('⚠️ Не загрузилось обложек: '+_imgFailN+'. Если включён VPN — проверь без него.',5000);_imgFailN=0;},900);
 }
+// «Deluxe Edition - Игра» → «Игра Deluxe Edition».
+function _editionAfterTitle(s){
+  return s.replace(/^([^-–—]*\bEdition)\s*[-–—]\s*(.+)$/i, '$2 $1');
+}
 // Те же правила очистки названия для IGDB-поиска, что в основном магазине (js/admin-images.js)
 function _cleanConsoleTitle(s){
-  s = s.replace(/^([^-–—]*\bEdition)\s*[-–—]\s*(.+)$/i, '$2 $1');
-  return s
+  return _editionAfterTitle(s)
     .normalize('NFD').replace(/[̀-ͯ]/g, '')
     .replace(/[™®©]/g, ' ')
     .replace(/\b([A-Za-z])\.\s+(?=[A-Za-z]\.)/g, '$1.')
@@ -2053,9 +2056,25 @@ function _hdQueries(title){
   const editionTitle=_cleanEditionTitle(title);
   return [consoleTitle, editionTitle===consoleTitle ? '' : editionTitle].filter(Boolean);
 }
+// FORK-1: при включении заменяем обложку отдельного издания только при совпадении игры и издания.
+const _HD_REQUIRE_MATCHING_EDITION=false;
+function _hdEdition(title){
+  if(typeof title!=='string'||title.includes('+')) return null;
+  const name=_hdPlain(_editionAfterTitle(title)).toLowerCase().replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  const match=name.match(/^(.+?) (game of the year|goty|g o t y|ultimate|deluxe|complete)(?: edition)?$/);
+  if(!match) return null;
+  const [, game, marker]=match;
+  const edition=/^(?:game of the year|g o t y)$/.test(marker)?'goty':marker;
+  return {game,edition};
+}
 // Отображаемое название сохраняет сведения об издании и играх в сборнике.
-function _hdAcceptCandidate(title, q, j){
-  return _hdAccept(q,j);
+function _hdAcceptCandidate(title, q, j, requireMatchingEdition=_HD_REQUIRE_MATCHING_EDITION){
+  if(!_hdAccept(q,j)) return false;
+  if(!requireMatchingEdition) return true;
+  const requested=_hdEdition(title);
+  if(!requested) return true;
+  const found=_hdEdition(j.matched);
+  return !!found && requested.game===found.game && requested.edition===found.edition;
 }
 async function _hdCoverUrl(title){
   if(!title) return null;
@@ -2065,7 +2084,7 @@ async function _hdCoverUrl(title){
       const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`);
       const j=await r.json();
       lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
-      if(_hdAcceptCandidate(title,q,j)){
+      if(_hdAcceptCandidate(title,q,j,_HD_REQUIRE_MATCHING_EDITION)){
         jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
         const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
         return `${API}/igdb/img?url=${encodeURIComponent(big)}`;
