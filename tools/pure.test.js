@@ -7,7 +7,7 @@ const pure = require('./pure-load');
 test('чистые функции загружаются из HTML без браузера', () => {
   for (const name of [
     '_cleanConsoleTitle', '_cleanEditionTitle', '_displayTitle',
-    '_hdPlain', '_hdAccept', '_lowMatchOk',
+    '_hdPlain', '_hdAccept', '_lowMatchOk', '_hdQueries', '_hdAcceptCandidate',
   ]) {
     assert.equal(typeof pure[name], 'function', name);
   }
@@ -97,3 +97,51 @@ for (const [query, confidence, matched, expected] of hdAcceptCases) {
 test('_hdAccept отклоняет ответ без обложки даже при высокой уверенности', () => {
   assert.equal(pure._hdAccept('Mass Effect', { confidence: 'high', matched: 'Mass Effect' }), false);
 });
+
+test('_hdQueries: пустое название не даёт запросов', () => {
+  for (const title of ['', '   ', null]) {
+    assert.deepEqual(Array.from(pure._hdQueries(title)), []);
+  }
+});
+
+test('_hdQueries: совпадающие запросы отправляются один раз', () => {
+  assert.deepEqual(Array.from(pure._hdQueries('Battlefield 6')), ['Battlefield 6']);
+});
+
+test('Коллаж: Battlefield 6 GOTY принимает HD базовой игры', () => {
+  const title = pure._displayTitle('Battlefield 6 Game of the Year Edition');
+  const queries = Array.from(pure._hdQueries(title));
+  assert.deepEqual(queries, [
+    'Battlefield 6 Game of the Year Edition',
+    'Battlefield 6',
+  ]);
+
+  // Журнал 02.12 фиксирует конечный запрос и вердикт. Ответ без обложки на первый запрос — допущение.
+  const [firstQuery, fallbackQuery] = queries;
+  assert.equal(pure._hdAcceptCandidate(title, firstQuery, { cover: null }), false);
+  assert.equal(pure._hdAcceptCandidate(title, fallbackQuery, {
+    cover,
+    confidence: 'high',
+    matched: 'Battlefield 6',
+  }), true);
+});
+
+for (const edition of ['Ultimate', 'Complete']) {
+  test(`Сторис: Far Cry 5 + Far Cry New Dawn ${edition} Edition отклоняет HD Double Pack`, () => {
+    const title = pure._displayTitle(`Far Cry 5 + Far Cry New Dawn ${edition} Edition`);
+    const queries = Array.from(pure._hdQueries(title));
+    assert.deepEqual(queries, [
+      `Far Cry 5 Far Cry New Dawn ${edition} Edition`,
+      'Far Cry 5 Far Cry New Dawn',
+    ]);
+
+    // Как и в сценарии Battlefield, ответ на первый запрос в журнале не зафиксирован.
+    const [firstQuery, fallbackQuery] = queries;
+    assert.equal(pure._hdAcceptCandidate(title, firstQuery, { cover: null }), false);
+    assert.equal(pure._hdAcceptCandidate(title, fallbackQuery, {
+      cover,
+      confidence: 'low',
+      matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack',
+    }), false);
+  });
+}

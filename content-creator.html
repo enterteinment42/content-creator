@@ -2047,17 +2047,25 @@ function _hdAccept(q, j){
   // medium: продолжение названия или дополнение/скин (как у low — по словам DLC, которых нет в запросе)
   return !j.matched||(!_hdExtends(q,j.matched)&&!_hdDlcAdded(q,j.matched));
 }
+function _hdQueries(title){
+  if(!title) return [];
+  const consoleTitle=_cleanConsoleTitle(title);
+  const editionTitle=_cleanEditionTitle(title);
+  return [consoleTitle, editionTitle===consoleTitle ? '' : editionTitle].filter(Boolean);
+}
+// Отображаемое название сохраняет сведения об издании и играх в сборнике.
+function _hdAcceptCandidate(title, q, j){
+  return _hdAccept(q,j);
+}
 async function _hdCoverUrl(title){
   if(!title) return null;
-  const q1=_cleanConsoleTitle(title), q2=_cleanEditionTitle(title);
   let lastQ=null, lastConf=null, lastMatched=null; // для журнала: почему HD не поехал
-  for(const q of [q1, (q2&&q2!==q1)?q2:null]){
-    if(!q) continue;
+  for(const q of _hdQueries(title)){
     try{
       const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`);
       const j=await r.json();
       lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
-      if(_hdAccept(q,j)){
+      if(_hdAcceptCandidate(title,q,j)){
         jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
         const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
         return `${API}/igdb/img?url=${encodeURIComponent(big)}`;

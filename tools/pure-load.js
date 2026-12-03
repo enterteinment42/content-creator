@@ -57,5 +57,7 @@ module.exports = vm.runInContext(`({
   _displayTitle,
   _hdPlain,
   _hdAccept,
-  _lowMatchOk
+  _lowMatchOk,
+  _hdQueries,
+  _hdAcceptCandidate
 })`, context);
