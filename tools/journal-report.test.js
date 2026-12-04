@@ -102,3 +102,41 @@ test('CLI читает два месяца каталога вместе или 
   assert.match(oct, /=== ЧТО ДОХОДИТ ДО РЕЗУЛЬТАТА =+\n\s+1  collage/);
   assert.match(oct, /Время от открытия до результата: медиана 12 мин, максимум 12 мин/);
 });
+
+test('CLI читает отдельный файл целиком даже с фильтром другого месяца', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-report-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, '2026-09.jsonl');
+  const events = [
+    { eid: 'used', ts: '2026-09-01T08:00:00Z', event: 'used', feature: 'openStory', device: 'phone', chainId: 'one' },
+    { eid: 'published', ts: '2026-10-02T10:00:00Z', event: 'published', kind: 'story', device: 'desktop', chainId: 'one', decisionMin: 7 },
+    { eid: 'used', ts: '2026-10-03T10:00:00Z', event: 'used', feature: 'openCollage', device: 'desktop' },
+  ];
+  fs.writeFileSync(file, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  const result = spawnSync(process.execPath, [report, file, '2026-11'], { encoding: 'utf8' });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.ok(result.stdout.startsWith('(снято дублей по eid: 1)\nЖурнал: ' + file + '\n'));
+  assert.match(result.stdout, /Событий: 2 · период 2026-09-01T08:00 … 2026-10-02T10:00/);
+  assert.match(result.stdout, /Устройства: phone 1, desktop 1/);
+  assert.match(result.stdout, /Цепочек \(работ над артефактом\): 1/);
+  assert.match(result.stdout, /=== ЧЕМ ПОЛЬЗУЮСЬ =+\n\s+1  openStory/);
+  assert.doesNotMatch(result.stdout, /\n\s+1  openCollage/);
+  assert.match(result.stdout, /=== ЧТО ДОХОДИТ ДО РЕЗУЛЬТАТА =+\n\s+1  story/);
+  assert.match(result.stdout, /Время от открытия до результата: медиана 7 мин, максимум 7 мин/);
+});
+
+test('CLI выдаёт пустой отчёт для журнала только с некорректными строками', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-report-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'invalid.jsonl');
+  fs.writeFileSync(file, 'null\n42\n"text"\nfalse\n[]\n{broken\n\n');
+
+  const result = spawnSync(process.execPath, [report, file], { encoding: 'utf8' });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, 'Журнал пуст: ' + file + '\n');
+});
