@@ -34,3 +34,21 @@ test('CLI сохраняет метрики, сортирует период и 
   assert.match(result.stdout, /Время от открытия до результата: медиана 7 мин, максимум 7 мин/);
   assert.match(result.stdout, /Ошибок: 1\n\s+1  export\n  последняя «export»: ошибка/);
 });
+
+test('CLI пропускает повреждённые строки и снимает дубли среди них', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-report-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'damaged.jsonl');
+  const event = { eid: 'same', ts: '2026-09-01T08:15:00Z', event: 'used', feature: 'openStory', device: 'phone', chainId: 'chain-1' };
+  fs.writeFileSync(file, ['null', JSON.stringify(event), '42', '{broken', '[]', JSON.stringify(event), '"text"'].join('\n') + '\n');
+
+  const result = spawnSync(process.execPath, [report, file], { encoding: 'utf8' });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal((result.stdout.match(/\(снято дублей по eid: 1\)/g) || []).length, 1);
+  assert.match(result.stdout, /Событий: 1 · период 2026-09-01T08:15 … 2026-09-01T08:15/);
+  assert.match(result.stdout, /Устройства: phone 1/);
+  assert.match(result.stdout, /Цепочек \(работ над артефактом\): 1/);
+  assert.match(result.stdout, /=== ЧЕМ ПОЛЬЗУЮСЬ =+\n\s+1  openStory/);
+});
