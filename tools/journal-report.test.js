@@ -52,3 +52,53 @@ test('CLI пропускает повреждённые строки и сним
   assert.match(result.stdout, /Цепочек \(работ над артефактом\): 1/);
   assert.match(result.stdout, /=== ЧЕМ ПОЛЬЗУЮСЬ =+\n\s+1  openStory/);
 });
+
+test('CLI читает два месяца каталога вместе или по фильтру месяца', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-report-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const september = [
+    { eid: 'shared', ts: '2026-09-20T12:00:00Z', event: 'published', kind: 'story', device: 'phone', chainId: 'sep', decisionMin: 7 },
+    { eid: 'sep-only', ts: '2026-09-01T08:00:00Z', event: 'used', feature: 'openStory', device: 'desktop', chainId: 'sep' },
+  ];
+  const october = [
+    { eid: 'shared', ts: '2026-10-02T10:00:00Z', event: 'published', kind: 'collage', device: 'desktop', chainId: 'oct', decisionMin: 12 },
+    { eid: 'oct-only', ts: '2026-10-15T18:00:00Z', event: 'used', feature: 'openCollage', device: 'phone', chainId: 'oct' },
+  ];
+  for (const [month, events] of [['2026-09', september], ['2026-10', october]]) {
+    fs.writeFileSync(path.join(dir, month + '.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  }
+
+  function run(month) {
+    const result = spawnSync(process.execPath, [report, dir, ...(month ? [month] : [])], { encoding: 'utf8' });
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.match(result.stdout, new RegExp('Журнал: ' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\n'));
+    return result.stdout;
+  }
+
+  const all = run();
+  assert.equal((all.match(/\(снято дублей по eid: 1\)/g) || []).length, 1);
+  assert.match(all, /Событий: 3 · период 2026-09-01T08:00 … 2026-10-15T18:00/);
+  assert.match(all, /Устройства: phone 2, desktop 1/);
+  assert.match(all, /Цепочек \(работ над артефактом\): 2/);
+  assert.match(all, /=== ЧЕМ ПОЛЬЗУЮСЬ =+\n\s+1  openStory\n\s+1  openCollage/);
+  assert.match(all, /=== ЧТО ДОХОДИТ ДО РЕЗУЛЬТАТА =+\n\s+1  story/);
+  assert.match(all, /Время от открытия до результата: медиана 7 мин, максимум 7 мин/);
+
+  const sep = run('2026-09');
+  assert.doesNotMatch(sep, /снято дублей по eid/);
+  assert.match(sep, /Событий: 2 · период 2026-09-01T08:00 … 2026-09-20T12:00/);
+  assert.match(sep, /Устройства: desktop 1, phone 1/);
+  assert.match(sep, /=== ЧЕМ ПОЛЬЗУЮСЬ =+\n\s+1  openStory/);
+  assert.match(sep, /=== ЧТО ДОХОДИТ ДО РЕЗУЛЬТАТА =+\n\s+1  story/);
+  assert.match(sep, /Время от открытия до результата: медиана 7 мин, максимум 7 мин/);
+
+  const oct = run('2026-10');
+  assert.doesNotMatch(oct, /снято дублей по eid/);
+  assert.match(oct, /Событий: 2 · период 2026-10-02T10:00 … 2026-10-15T18:00/);
+  assert.match(oct, /Устройства: desktop 1, phone 1/);
+  assert.match(oct, /=== ЧЕМ ПОЛЬЗУЮСЬ =+\n\s+1  openCollage/);
+  assert.match(oct, /=== ЧТО ДОХОДИТ ДО РЕЗУЛЬТАТА =+\n\s+1  collage/);
+  assert.match(oct, /Время от открытия до результата: медиана 12 мин, максимум 12 мин/);
+});
