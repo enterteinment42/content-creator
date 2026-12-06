@@ -53,6 +53,13 @@ const internals = evaluate(`({
   _hdCoverUrl: typeof _hdCoverUrl === 'function' ? _hdCoverUrl : undefined,
   _hdCoverSearch: typeof _hdCoverSearch === 'function' ? _hdCoverSearch : undefined,
   _hdPickCover: typeof _hdPickCover === 'function' ? _hdPickCover : undefined,
+  _coverChoiceKey: typeof _coverChoiceKey === 'function' ? _coverChoiceKey : undefined,
+  _coverChoiceGet: typeof _coverChoiceGet === 'function' ? _coverChoiceGet : undefined,
+  _coverChoiceHas: typeof _coverChoiceHas === 'function' ? _coverChoiceHas : undefined,
+  _coverChoiceSet: typeof _coverChoiceSet === 'function' ? _coverChoiceSet : undefined,
+  _coverChoiceClear: typeof _coverChoiceClear === 'function' ? _coverChoiceClear : undefined,
+  COVER_CHOICE_PREFIX: typeof COVER_CHOICE_PREFIX === 'string' ? COVER_CHOICE_PREFIX : undefined,
+  COVER_CHOICE_MAX: typeof COVER_CHOICE_MAX === 'number' ? COVER_CHOICE_MAX : undefined,
   _HD_FP: typeof _HD_FP === 'object' ? _HD_FP : undefined,
   _safeImgUrl: typeof _safeImgUrl === 'function' ? _safeImgUrl : undefined,
   API: typeof API === 'string' ? API : undefined
@@ -658,7 +665,7 @@ function makePixels({ plate = [15, 15, 15], badge = null, noise = 0, bg = 0, fla
 
 const fpOf = (pixels) => internals._hdFingerprint(pixels, 16, 16);
 
-function sourceBrowser({ patterns = {}, load, width = 300, height = 400, pixelFn } = {}) {
+function sourceBrowser({ patterns = {}, load, width = 300, height = 400, pixelFn, storageData, storage } = {}) {
   const bySrc = new Map(Object.entries(patterns));
   const canvases = createCanvases({
     pixels: pixelFn || ((canvas) => {
@@ -666,7 +673,7 @@ function sourceBrowser({ patterns = {}, load, width = 300, height = 400, pixelFn
       return bySrc.get(img && img._src) || makePixels();
     }),
   });
-  return installBrowser({ canvases, imageOptions: { load, width, height } });
+  return installBrowser({ canvases, storageData, storage, imageOptions: { load, width, height } });
 }
 
 test('Ч2: отпечаток принимает ту же обложку в лёгкой копии', () => {
@@ -1083,3 +1090,156 @@ test('Ч3: старый _hdCoverUrl сохраняет прежнее повед
   assert.equal(url, HD_FROM_COVER);
 });
 
+
+// ── Ч4: хранилище ручного выбора обложки ────────────────────
+// Сохранённый выбор игры (ключ _gameMatchKey) идёт выше автоподбора; HTTP(S) хранится ровно
+// как URL пикера, data: ужимается в JPEG; неудачная запись/чтение не затирают прежнюю запись.
+
+function captureToasts() {
+  evaluate(`globalThis.__toastLog=[]; globalThis.showToast=function(m){ globalThis.__toastLog.push(String(m)); };`);
+  return {
+    all: () => Array.from(evaluate('globalThis.__toastLog')),
+    last: () => evaluate('globalThis.__toastLog.length ? globalThis.__toastLog[globalThis.__toastLog.length-1] : ""'),
+  };
+}
+
+const BF6 = { id: 1, title: 'Battlefield 6', _platform: 'PS5' };
+const choiceStoreKey = (g) => internals.COVER_CHOICE_PREFIX + internals._gameMatchKey(g);
+
+test('Ч4: сохранённая обложка завершает выбор без автоподбора', async () => {
+  const SAVED = 'https://api.poigraem.shop/image/covers/manual-bf6.jpg';
+  const b = installBrowser({
+    storageData: { [choiceStoreKey(BF6)]: JSON.stringify({ url: SAVED, ts: 1 }) },
+    imageOptions: { load: (src) => (src === SAVED ? 'load' : 'error') },
+  });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { ...BF6, icon: ICON, _coverSrc: IGDB_SRC },
+    { search: async () => { searchCalls++; return null; } });
+  assert.equal(res.reason, 'saved');
+  assert.equal(res.source, 'saved');
+  assert.equal(res.url, SAVED);
+  assert.ok(res.img);
+  assert.equal(res.savedKey, internals._gameMatchKey(BF6));
+  assert.equal(searchCalls, 0);
+  assert.equal(b.network.calls.length, 0);
+  assert.equal(b.images.requests.length, 1);
+  assert.equal(b.images.requests[0].src, SAVED);
+});
+
+test('Ч4: HTTP(S) хранится ровно в виде URL пикера', async () => {
+  installBrowser({});
+  const url = 'https://images.igdb.com/igdb/image/upload/t_1080p/co1.jpg';
+  const saved = await internals._coverChoiceSet(BF6, url);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.url, url);
+  assert.equal(internals._coverChoiceGet(BF6).url, url);
+  const raw = JSON.parse(evaluate(`localStorage.getItem(${JSON.stringify(choiceStoreKey(BF6))})`));
+  assert.equal(raw.url, url);
+});
+
+test('Ч4: data: ужимается в JPEG до 1080px без апскейла', async () => {
+  const canvases = createCanvases();
+  installBrowser({ canvases, imageOptions: { load: () => 'load', width: 2000, height: 3000 } });
+  const g = { id: 1, title: 'Game', _platform: 'PS5' };
+  const big = await internals._coverChoiceSet(g, 'data:image/png;base64,AAAA');
+  assert.equal(big.ok, true);
+  assert.ok(String(big.url).startsWith('data:image/jpeg'));
+  assert.equal(canvases.created[0].width, 720);
+  assert.equal(canvases.created[0].height, 1080);
+  assert.equal(internals._coverChoiceGet(g).url, big.url);
+
+  const small = createCanvases();
+  installBrowser({ canvases: small, imageOptions: { load: () => 'load', width: 800, height: 600 } });
+  await internals._coverChoiceSet(g, 'data:image/png;base64,BBBB');
+  assert.equal(small.created[0].width, 800);
+  assert.equal(small.created[0].height, 600);
+});
+
+test('Ч4: новый id берёт ту же запись, другая платформа — нет', async () => {
+  const SAVED = 'https://api.poigraem.shop/image/covers/x.jpg';
+  installBrowser({});
+  await internals._coverChoiceSet(BF6, SAVED);
+  assert.equal(internals._coverChoiceGet({ id: 909, title: 'Battlefield 6', _platform: 'PS5' }).url, SAVED);
+  assert.equal(internals._coverChoiceGet({ id: 909, title: 'Battlefield 6', _platform: 'PS4' }), null);
+  assert.equal(internals._coverChoiceGet({ id: 909, title: 'Battlefield 6' }), null);
+});
+
+test('Ч4: сброс удаляет запись только одной игры', async () => {
+  installBrowser({});
+  const farCry = { id: 2, title: 'Far Cry 5', _platform: 'PS5' };
+  await internals._coverChoiceSet(BF6, 'https://api.poigraem.shop/a.jpg');
+  await internals._coverChoiceSet(farCry, 'https://api.poigraem.shop/b.jpg');
+  assert.equal(internals._coverChoiceClear(BF6), true);
+  assert.equal(internals._coverChoiceGet(BF6), null);
+  assert.equal(internals._coverChoiceGet(farCry).url, 'https://api.poigraem.shop/b.jpg');
+});
+
+test('Ч4: свой товар в хранилище не пишется', async () => {
+  installBrowser({});
+  const custom = { id: null, title: 'Свой товар', _custom: true };
+  const res = await internals._coverChoiceSet(custom, 'https://api.poigraem.shop/c.jpg');
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'key');
+  assert.equal(internals._coverChoiceGet(custom), null);
+});
+
+test('Ч4: отказ хранилища не затирает прежнюю запись и говорит тостом', async () => {
+  const storage = createStorage(
+    { [choiceStoreKey(BF6)]: JSON.stringify({ url: 'https://api.poigraem.shop/old.jpg', ts: 1 }) },
+    { failWrites: true },
+  );
+  installBrowser({ storage });
+  const toasts = captureToasts();
+  const res = await internals._coverChoiceSet(BF6, 'https://api.poigraem.shop/new.jpg');
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'storage');
+  assert.equal(internals._coverChoiceGet(BF6).url, 'https://api.poigraem.shop/old.jpg');
+  assert.equal(toasts.all().length, 1);
+  assert.match(toasts.last(), /сохранить/i);
+});
+
+test('Ч4: битая сохранённая ссылка — тост, автоподбор и запись сохранена', async () => {
+  const BAD = 'https://api.poigraem.shop/image/covers/gone.jpg';
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const g = { ...BF6, icon: ICON, _coverSrc: IGDB_SRC };
+  sourceBrowser({
+    patterns: {
+      [ICON]: makePixels(),
+      [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+      [proxied(fullRaw)]: makePixels(),
+    },
+    load: (src) => (src === BAD ? 'error' : 'load'),
+    storageData: { [choiceStoreKey(BF6)]: JSON.stringify({ url: BAD, ts: 1 }) },
+  });
+  const toasts = captureToasts();
+  const res = await internals._hdPickCover(g, {});
+  assert.equal(res.reason, 'source');
+  assert.equal(res.source, 'source');
+  assert.equal(res.savedFailed, true);
+  assert.equal(internals._coverChoiceGet(BF6).url, BAD);
+  assert.equal(toasts.all().length, 1);
+  assert.match(toasts.last(), /Battlefield 6/);
+});
+
+test('Ч4: запись переживает повторное чтение и «перезагрузку»', async () => {
+  const storage = createStorage();
+  installBrowser({ storage });
+  await internals._coverChoiceSet(BF6, 'https://api.poigraem.shop/keep.jpg');
+  assert.equal(internals._coverChoiceGet(BF6).url, 'https://api.poigraem.shop/keep.jpg');
+  installBrowser({ storage });
+  assert.equal(internals._coverChoiceGet(BF6).url, 'https://api.poigraem.shop/keep.jpg');
+  assert.equal(internals._coverChoiceHas(BF6), true);
+});
+
+test('Ч4: saved:false (аудит) не читает ручной выбор', async () => {
+  const SAVED = 'https://api.poigraem.shop/image/covers/saved.jpg';
+  installBrowser({
+    storageData: { [choiceStoreKey(BF6)]: JSON.stringify({ url: SAVED, ts: 1 }) },
+    fetchHandler: () => ({ status: 200, json: async () => ({ cover, confidence: 'high', matched: 'Battlefield 6' }) }),
+  });
+  const res = await internals._hdPickCover({ ...BF6, icon: ICON }, { saved: false });
+  assert.equal(res.reason, 'search');
+  assert.notEqual(res.url, SAVED);
+});
