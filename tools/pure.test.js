@@ -50,6 +50,9 @@ const internals = evaluate(`({
   _hdCompareFp: typeof _hdCompareFp === 'function' ? _hdCompareFp : undefined,
   _hdFpSame: typeof _hdFpSame === 'function' ? _hdFpSame : undefined,
   _hdSourceCover: typeof _hdSourceCover === 'function' ? _hdSourceCover : undefined,
+  _hdCoverUrl: typeof _hdCoverUrl === 'function' ? _hdCoverUrl : undefined,
+  _hdCoverSearch: typeof _hdCoverSearch === 'function' ? _hdCoverSearch : undefined,
+  _hdPickCover: typeof _hdPickCover === 'function' ? _hdPickCover : undefined,
   _HD_FP: typeof _HD_FP === 'object' ? _HD_FP : undefined,
   _safeImgUrl: typeof _safeImgUrl === 'function' ? _safeImgUrl : undefined,
   API: typeof API === 'string' ? API : undefined
@@ -216,6 +219,14 @@ function installBrowser(options = {}) {
   const document = options.document || createDocument(canvases);
   const network = options.network || createNetwork(options.fetchHandler);
   const location = options.location || { href: 'https://example.test/content-creator.html', hostname: 'example.test' };
+  // Журнал (jEvent) взводит таймер отложенной отправки на минуту. В тестах он не должен
+  // держать процесс: длинные таймеры (журнал, 60 с) снимаем с учёта event loop. Короткие
+  // таймауты загрузки картинок остаются обычными — на них тесты и ждут.
+  const testSetTimeout = (fn, ms, ...args) => {
+    const timer = setTimeout(fn, ms, ...args);
+    if (ms >= 10000 && timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
+  };
   Object.assign(context, {
     localStorage: storage,
     Image: images.Image,
@@ -224,7 +235,7 @@ function installBrowser(options = {}) {
     location,
     URL,
     URLSearchParams,
-    setTimeout,
+    setTimeout: testSetTimeout,
     clearTimeout,
   });
   return { storage, images, canvases, document, network, location };
@@ -876,3 +887,199 @@ test('Ч2: уже загруженный icon из превью не качае�
   assert.equal(b.images.requests.filter((r) => r.src === ICON).length, 1);
   assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
 });
+
+// ── Ч3: общий автоподбор обложки (_hdPickCover) ──────────────
+// Порядок веток: свой товар/ручная замена → _coverSrc (без поиска IGDB) → поиск IGDB
+// (с проверками N-77) → icon/featuredImg. Число поисковых вызовов важно: при _coverSrc
+// поиск не должен запускаться даже на сбоях.
+
+const HD_FROM_COVER = proxied(cover.replace(/\/t_[a-z0-9_]+\//, '/t_1080p/'));
+
+test('Ч3: свой товар и ручная замена слота пропускают автоапгрейд', async () => {
+  const b = sourceBrowser({ patterns: { [ICON]: makePixels() } });
+  let searchCalls = 0;
+  const search = async () => { searchCalls++; return null; };
+
+  const custom = await internals._hdPickCover(
+    { title: 'Свой товар', icon: ICON, _coverSrc: IGDB_SRC, _custom: true }, { search });
+  assert.equal(custom.reason, 'custom');
+  assert.equal(custom.source, 'custom');
+  assert.equal(custom.url, ICON);
+  assert.equal(b.images.requests.length, 0);
+  assert.equal(searchCalls, 0);
+
+  const replaced = await internals._hdPickCover(
+    { title: 'Game', icon: ICON, _coverSrc: IGDB_SRC, _replaced: true },
+    { currentUrl: 'data:image/jpeg;base64,ZZZ', search });
+  assert.equal(replaced.reason, 'replaced');
+  assert.equal(replaced.source, 'replaced');
+  assert.equal(replaced.url, 'data:image/jpeg;base64,ZZZ');
+  assert.equal(b.images.requests.length, 0);
+  assert.equal(searchCalls, 0);
+});
+
+test('Ч3: _coverSrc — HD исходника без поиска IGDB', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { title: 'Game', icon: ICON, _coverSrc: IGDB_SRC },
+    { search: async () => { searchCalls++; throw new Error('search must not run'); } });
+  assert.equal(res.reason, 'source');
+  assert.equal(res.source, 'source');
+  assert.equal(res.kind, 'igdb');
+  assert.equal(res.url, proxied(fullRaw));
+  assert.ok(res.img);
+  assert.deepEqual(Array.from(res.tries), []);
+  assert.equal(searchCalls, 0);
+  assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
+});
+
+test('Ч3: _coverSrc — расхождение отпечатка оставляет icon и не ищет IGDB', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ plate: [201, 162, 39] }),
+  } });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { title: 'Game', icon: ICON, _coverSrc: IGDB_SRC },
+    { search: async () => { searchCalls++; return null; } });
+  assert.equal(res.reason, 'mismatch');
+  assert.equal(res.source, 'icon');
+  assert.equal(res.url, ICON);
+  assert.equal(searchCalls, 0);
+  assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч3: неизвестный источник _coverSrc оставляет icon без загрузок и поиска', async () => {
+  const b = sourceBrowser();
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { title: 'Game', icon: ICON, _coverSrc: 'https://api.poigraem.shop/image/covers/x.jpg' },
+    { search: async () => { searchCalls++; return null; } });
+  assert.equal(res.reason, 'source-unknown');
+  assert.equal(res.url, ICON);
+  assert.equal(searchCalls, 0);
+  assert.equal(b.images.requests.length, 0);
+});
+
+test('Ч3: ошибка HD из _coverSrc оставляет icon без поиска', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const fullUrl = proxied(fullRaw);
+  const b = sourceBrowser({
+    patterns: { [ICON]: makePixels(), [proxied(cmpRaw)]: makePixels({ noise: 1 }) },
+    load: (src) => (src === fullUrl ? 'error' : 'load'),
+  });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { title: 'Game', icon: ICON, _coverSrc: IGDB_SRC },
+    { search: async () => { searchCalls++; return null; } });
+  assert.equal(res.reason, 'hd-load');
+  assert.equal(res.source, 'icon');
+  assert.equal(res.url, ICON);
+  assert.equal(searchCalls, 0);
+  assert.equal(b.images.requests.length, 3);
+});
+
+test('Ч3: без _coverSrc — поиск IGDB с проверкой издания N-77', async () => {
+  const title = 'Battlefield 6 Game of the Year Edition';
+  const b = sourceBrowser();
+  const calls = [];
+  const search = async (q) => {
+    calls.push(q);
+    if (q === 'Battlefield 6 Game of the Year Edition') {
+      return { cover, confidence: 'high', matched: 'Battlefield 6' };
+    }
+    return { cover, confidence: 'high', matched: 'Battlefield 6: GOTY Edition' };
+  };
+  const res = await internals._hdPickCover({ title, icon: ICON }, { search });
+  assert.equal(res.reason, 'search');
+  assert.equal(res.source, 'search');
+  assert.equal(res.url, HD_FROM_COVER);
+  assert.ok(res.img);
+  assert.deepEqual(calls, ['Battlefield 6 Game of the Year Edition', 'Battlefield 6']);
+  const tries = Array.from(res.tries);
+  assert.equal(tries.length, 2);
+  assert.equal(tries[0].matched, 'Battlefield 6');
+  assert.equal(tries[1].matched, 'Battlefield 6: GOTY Edition');
+  assert.equal(b.network.calls.length, 0);
+});
+
+test('Ч3: без _coverSrc — Double Pack N-77 принимается', async () => {
+  const title = 'Far Cry 5 + Far Cry New Dawn Ultimate Edition';
+  sourceBrowser();
+  const calls = [];
+  const res = await internals._hdPickCover({ title, icon: ICON }, {
+    search: async (q) => {
+      calls.push(q);
+      return { cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack' };
+    },
+  });
+  assert.equal(res.reason, 'search');
+  assert.equal(res.url, HD_FROM_COVER);
+  assert.deepEqual(calls, ['Far Cry 5 Far Cry New Dawn Ultimate Edition']);
+});
+
+test('Ч3: поиск промахнулся — остаётся icon, featuredImg только без icon', async () => {
+  sourceBrowser();
+  const search = async () => null;
+  const featured = 'https://api.poigraem.shop/image/covers/f.jpg';
+
+  const withIcon = await internals._hdPickCover({ title: 'Game', icon: ICON, featuredImg: featured }, { search });
+  assert.equal(withIcon.reason, 'search-miss');
+  assert.equal(withIcon.url, ICON);
+
+  const withoutIcon = await internals._hdPickCover({ title: 'Game', featuredImg: featured }, { search });
+  assert.equal(withoutIcon.reason, 'search-miss');
+  assert.equal(withoutIcon.url, featured);
+});
+
+test('Ч3: HD из поиска не доехал — фолбэк на icon', async () => {
+  const b = sourceBrowser({ load: (src) => (src === HD_FROM_COVER ? 'error' : 'load') });
+  const res = await internals._hdPickCover({ title: 'Game', icon: ICON }, {
+    search: async () => ({ cover, confidence: 'high', matched: 'Game' }),
+  });
+  assert.equal(res.reason, 'hd-load');
+  assert.equal(res.source, 'icon');
+  assert.equal(res.url, ICON);
+  assert.equal(Array.from(res.tries).length, 1);
+  assert.equal(b.images.requests.length, 1);
+  assert.equal(b.images.requests[0].src, HD_FROM_COVER);
+});
+
+test('Ч3: уже загруженный icon из превью не качается второй раз', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const b = sourceBrowser({ patterns: {
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  const iconImg = await new Promise((resolve) => {
+    const img = new b.images.Image();
+    img.onload = () => resolve(img);
+    img.src = ICON;
+  });
+  const res = await internals._hdPickCover(
+    { title: 'Game', icon: ICON, _coverSrc: IGDB_SRC }, { iconImg });
+  assert.equal(res.reason, 'source');
+  assert.equal(b.images.requests.filter((r) => r.src === ICON).length, 1);
+  assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
+});
+
+test('Ч3: старый _hdCoverUrl сохраняет прежнее поведение (флаги N-77 выключены)', async () => {
+  const title = 'Battlefield 6 Game of the Year Edition';
+  installBrowser({ fetchHandler: () => ({
+    status: 200,
+    json: async () => ({ cover, confidence: 'high', matched: 'Battlefield 6' }),
+  }) });
+  const url = await internals._hdCoverUrl(title);
+  assert.equal(url, HD_FROM_COVER);
+});
+

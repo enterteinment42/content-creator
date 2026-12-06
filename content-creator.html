@@ -2092,25 +2092,47 @@ function _hdAcceptCandidate(title, q, j,
   const found=_hdEdition(j.matched);
   return !!found && requested.game===found.game && requested.edition===found.edition;
 }
-async function _hdCoverUrl(title){
-  if(!title) return null;
+// Один проход поиска IGDB. Общий для старых вызовов (_hdCoverUrl), нового автоподбора
+// (_hdPickCover) и аудита каталога: аудит передаёт свой retry-обработчик через opts.search,
+// чтобы не заводить второй алгоритм выбора. Возвращает {url, tries} — попытки нужны отчёту.
+// opts.requireMatchingEdition / allowMatchingDoublePack по умолчанию берут старые константы
+// N-77, новый путь передаёт true явно.
+async function _hdCoverSearch(title, opts){
+  const o=opts||{};
+  const requireMatchingEdition=o.requireMatchingEdition!==undefined?!!o.requireMatchingEdition:_HD_REQUIRE_MATCHING_EDITION;
+  const allowMatchingDoublePack=o.allowMatchingDoublePack!==undefined?!!o.allowMatchingDoublePack:_HD_ALLOW_MATCHING_DOUBLE_PACK;
+  const search=typeof o.search==='function'?o.search:null;
+  if(!title) return {url:null,tries:[]};
+  const tries=[];
   let lastQ=null, lastConf=null, lastMatched=null; // для журнала: почему HD не поехал
   for(const q of _hdQueries(title)){
+    let j=null;
     try{
-      const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`);
-      const j=await r.json();
-      lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
-      if(_hdAcceptCandidate(title,q,j)){
-        jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
-        const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
-        return `${API}/igdb/img?url=${encodeURIComponent(big)}`;
-      }
-    }catch(e){ jError('hd_cover',e&&e.message,{title,q}); }
+      if(search) j=await search(q,title);
+      else { const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`); j=await r.json(); }
+    }catch(e){
+      jError('hd_cover',e&&e.message,{title,q});
+      tries.push({q,error:(e&&e.message)||'error'});
+      continue;
+    }
+    lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
+    const row={q,confidence:lastConf,matched:lastMatched,cover:!!(j&&j.cover)};
+    if(j&&j.error) row.error=j.error;
+    tries.push(row);
+    if(_hdAcceptCandidate(title,q,j,requireMatchingEdition,allowMatchingDoublePack)){
+      jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
+      const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
+      return {url:`${API}/igdb/img?url=${encodeURIComponent(big)}`,tries};
+    }
   }
   // Тихая деградация до мыльной 264px-обложки из снапшота: до журнала этого не
   // было видно вообще — ни какие игры страдают, ни почему матч не прошёл.
   jEvent('hd_miss',{title,q:lastQ,confidence:lastConf,matched:lastMatched});
-  return null;
+  return {url:null,tries};
+}
+async function _hdCoverUrl(title){
+  const r=await _hdCoverSearch(title);
+  return r.url;
 }
 // ── HD-обложка из исходника магазина (_coverSrc) ───────────
 // Магазин уже выбрал верную обложку и записал её исходник в снапшот (_coverSrc): IGDB t_cover_big,
@@ -2264,6 +2286,76 @@ async function _hdSourceCover(icon,coverSrc,timeoutMs=8000,iconImg=null){
   const fullImg=await _hdLoadImage(fullUrl,timeoutMs);
   if(!fullImg) return {url:null,reason:'hd-load',kind:info.kind,metrics};
   return {url:fullUrl,img:fullImg,reason:'source',kind:info.kind,metrics};
+}
+// ── Общий автоподбор обложки ────────────────────────────────
+// Единый асинхронный выбор для коллажа, сторис, пакета и аудита каталога. Порядок веток:
+//   1) свой товар (_custom) или слот, заменённый руками в открытом окне (_replaced), —
+//      автоапгрейд не трогает: возвращаем текущую/лёгкую картинку;
+//   2) есть _coverSrc — HD того же источника (IGDB t_1080p / PS Store w=1080) только после
+//      совпадения отпечатка с icon и успешной загрузки. Не совпало / сомнение / чужой хост /
+//      битый адрес / ошибка загрузки — тихо остаётся icon (featuredImg — только если icon нет);
+//   3) _coverSrc нет — прежний поиск IGDB (_hdQueries по _displayTitle) с проверками издания
+//      и Double Pack N-77, включёнными явно (для старых вызовов они по-прежнему выключены).
+// Результат: {url, img, reason, source, base, title, kind, metrics, tries, coverSrc}.
+// url готов к <img src>; img — уже загруженный Image, если он есть (HD), иначе null.
+// iconImg — icon, который превью уже загрузило (коллаж: loadImgEl, сторис: _stLoadImgs),
+// поэтому второй раз его не качаем. opts переопределяет поля записи каталога и поведение:
+// icon/featuredImg/coverSrc/custom/replaced/title/displayTitle/currentUrl/iconImg/timeoutMs/
+// stage (этап _imgFail для диагностики) и search (retry-обработчик аудита: q → ответ IGDB).
+async function _hdPickCover(g, opts){
+  const o=opts||{};
+  const pick=(k,def)=>o[k]!==undefined?o[k]:def;
+  const icon=pick('icon',(g&&g.icon)||'');
+  const featured=pick('featuredImg',(g&&g.featuredImg)||'');
+  const coverSrc=pick('coverSrc',(g&&g._coverSrc)||'');
+  const custom=!!pick('custom',!!(g&&g._custom));
+  const replaced=!!pick('replaced',!!(g&&g._replaced));
+  const title=pick('title',(g&&g.title)||'');
+  const displayTitle=pick('displayTitle',_displayTitle(title));
+  const currentUrl=pick('currentUrl',null);
+  const timeoutMs=pick('timeoutMs',8000);
+  const stage=pick('stage','hd_pick');
+  // Прежний запасной порядок снапшота: icon, затем featuredImg. Ручную замену слота
+  // (_replaced) возвращаем как есть — это и есть выбранная человеком картинка.
+  const baseRaw=icon||featured||null;
+  const baseUrl=currentUrl?String(currentUrl):(_safeImgUrl(_igdbOriginal(baseRaw))||null);
+  const base={url:baseUrl,img:null,reason:'icon',source:'icon',base:baseUrl,title:displayTitle,coverSrc:coverSrc||null};
+  if(custom) return Object.assign({},base,{reason:'custom',source:'custom'});
+  if(replaced) return Object.assign({},base,{reason:'replaced',source:'replaced'});
+  if(coverSrc){
+    let res=null;
+    try{ res=await _hdSourceCover(icon,coverSrc,timeoutMs,pick('iconImg',null)); }
+    catch(e){ res={url:null,reason:'error'}; }
+    if(res&&res.url){
+      jEvent('hd_ok',{title:displayTitle,source:'coverSrc',kind:res.kind||null});
+      return {url:res.url,img:res.img||null,reason:res.reason||'source',source:'source',base:baseUrl,
+        title:displayTitle,coverSrc,kind:res.kind||null,metrics:res.metrics||null,tries:[]};
+    }
+    const reason=(res&&res.reason)||'source-miss';
+    jEvent('hd_miss',{title:displayTitle,source:'coverSrc',reason,kind:(res&&res.kind)||null});
+    // Диагностика загрузки — в существующем _imgFail; data: он сам сокращает, содержимое не пишет.
+    if(reason==='icon-load'||reason==='compare-load'||reason==='hd-load'||reason==='error'){
+      _imgFail(stage,coverSrc||icon,{title:displayTitle,hd:true,reason});
+    }
+    return Object.assign({},base,{reason,source:'icon',kind:(res&&res.kind)||null,
+      metrics:(res&&res.metrics)||null,coverSrc});
+  }
+  if(!displayTitle) return Object.assign({},base,{reason:'no-title',source:'icon',tries:[]});
+  // Новый путь: проверки издания и Double Pack N-77 включены явно; аудит может подставить
+  // свой retry-обработчик search, алгоритм выбора остаётся один и тот же.
+  const found=await _hdCoverSearch(displayTitle,{requireMatchingEdition:true,
+    allowMatchingDoublePack:true,search:pick('search',null)});
+  const tries=found.tries||[];
+  if(!found.url) return Object.assign({},base,{reason:'search-miss',source:'icon',tries});
+  // HD из поиска меняем только после успешной загрузки: не доехал — остаётся icon.
+  const hdImg=await _hdLoadImage(found.url,timeoutMs);
+  if(!hdImg){
+    _imgFail(stage,found.url,{title:displayTitle,hd:true});
+    jEvent('hd_miss',{title:displayTitle,source:'search',reason:'hd-load'});
+    return Object.assign({},base,{reason:'hd-load',source:'icon',tries});
+  }
+  return {url:found.url,img:hdImg,reason:'search',source:'search',base:baseUrl,
+    title:displayTitle,coverSrc:null,kind:null,metrics:null,tries};
 }
 let collageCovers=[];
 let _previewCells=[];
