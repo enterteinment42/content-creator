@@ -55,6 +55,7 @@ const internals = evaluate(`({
   _hdPickCover: typeof _hdPickCover === 'function' ? _hdPickCover : undefined,
   _collageUpgradeSlot: typeof _collageUpgradeSlot === 'function' ? _collageUpgradeSlot : undefined,
   _stUpgradeSlotHD: typeof _stUpgradeSlotHD === 'function' ? _stUpgradeSlotHD : undefined,
+  downloadStoryBatch: typeof downloadStoryBatch === 'function' ? downloadStoryBatch : undefined,
   _pickerApply: typeof _pickerApply === 'function' ? _pickerApply : undefined,
   _pickerFromFile: typeof _pickerFromFile === 'function' ? _pickerFromFile : undefined,
   _pickerResetChoice: typeof _pickerResetChoice === 'function' ? _pickerResetChoice : undefined,
@@ -371,7 +372,7 @@ test('_hdQueries: совпадающие запросы отправляются
   assert.deepEqual(Array.from(pure._hdQueries('Battlefield 6')), ['Battlefield 6']);
 });
 
-test('Коллаж: по умолчанию Battlefield 6 GOTY принимает HD базовой игры', () => {
+test('Ч7: Battlefield 6 GOTY не берёт базовую обложку при high на обеих попытках', () => {
   const title = pure._displayTitle('Battlefield 6 Game of the Year Edition');
   const queries = Array.from(pure._hdQueries(title));
   assert.deepEqual(queries, [
@@ -379,62 +380,63 @@ test('Коллаж: по умолчанию Battlefield 6 GOTY принимае�
     'Battlefield 6',
   ]);
 
-  // Журнал 02.12 фиксирует конечный запрос и вердикт. Ответ без обложки на первый запрос — допущение.
-  const [firstQuery, fallbackQuery] = queries;
-  assert.equal(pure._hdAcceptCandidate(title, firstQuery, { cover: null }), false);
-  assert.equal(pure._hdAcceptCandidate(title, fallbackQuery, {
-    cover,
-    confidence: 'high',
-    matched: 'Battlefield 6',
-  }), true);
+  for (const query of queries) {
+    assert.equal(pure._hdAcceptCandidate(title, query, {
+      cover,
+      confidence: 'high',
+      matched: 'Battlefield 6',
+    }), false, query);
+  }
+  // Базовая _hdAccept осталась прежней: запрет даёт именно проверка издания.
+  assert.equal(pure._hdAccept('Battlefield 6', { cover, confidence: 'high', matched: 'Battlefield 6' }), true);
 });
 
-test('FORK-1: Battlefield 6 GOTY сверяет издание и игру на обеих попытках', () => {
+test('N-77: Battlefield 6 GOTY сверяет издание и игру на обеих попытках', () => {
   const title = pure._displayTitle('Battlefield 6 Game of the Year Edition');
   for (const query of pure._hdQueries(title)) {
     for (const matched of [undefined, 'Battlefield 6', 'Battlefield 6 Deluxe Edition', 'Battlefield 5 GOTY']) {
-      assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched }, true), false,
+      assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched }), false,
         `${query} → ${matched}`);
     }
     for (const matched of ['Battlefield 6: GOTY Edition', 'Battlefield 6 (G.O.T.Y.)']) {
-      assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched }, true), true,
+      assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched }), true,
         `${query} → ${matched}`);
     }
   }
 });
 
 for (const edition of ['Ultimate', 'Deluxe', 'Complete']) {
-  test(`FORK-1: ${edition} Edition требует совпадения издания`, () => {
+  test(`N-77: ${edition} Edition требует совпадения издания`, () => {
     const title = `Game X ${edition} Edition`;
     const [query] = pure._hdQueries(title);
-    assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X' }, true), false);
+    assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X' }), false);
     const matched = `Game X: ${edition} Edition`;
-    assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'low', matched }, true), true);
-    assert.equal(pure._hdAcceptCandidate(title, query, { confidence: 'high', matched }, true), false);
+    assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'low', matched }), true);
+    assert.equal(pure._hdAcceptCandidate(title, query, { confidence: 'high', matched }), false);
   });
 }
 
-test('FORK-1: обычный Battlefield 6 сохраняет прежнюю проверку HD', () => {
+test('N-77: обычный Battlefield 6 сохраняет прежнюю проверку HD', () => {
   const title = 'Battlefield 6';
-  assert.equal(pure._hdAcceptCandidate(title, title, { cover, confidence: 'high', matched: title }, true), true);
+  assert.equal(pure._hdAcceptCandidate(title, title, { cover, confidence: 'high', matched: title }), true);
 });
 
-test('FORK-1: учитывает издание в начале названия', () => {
+test('N-77: учитывает издание в начале названия', () => {
   const title = 'Deluxe Edition - Game X';
   const [query] = pure._hdQueries(title);
-  assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X' }, true), false);
-  assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X: Deluxe Edition' }, true), true);
+  assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X' }), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { cover, confidence: 'high', matched: 'Game X: Deluxe Edition' }), true);
 });
 
-test('FORK-1: отдельная проверка издания не применяется к сборникам', () => {
+test('N-77: отдельная проверка издания не применяется к сборникам', () => {
   const title = 'Game X + Game Y Ultimate Edition';
   const [, query] = pure._hdQueries(title);
   const response = { cover, confidence: 'high', matched: 'Game X + Game Y' };
-  assert.equal(pure._hdAcceptCandidate(title, query, response, true), true);
+  assert.equal(pure._hdAcceptCandidate(title, query, response), true);
 });
 
 for (const edition of ['Ultimate', 'Complete']) {
-  test(`Сторис: Far Cry 5 + Far Cry New Dawn ${edition} Edition отклоняет HD Double Pack`, () => {
+  test(`Ч7: Far Cry 5 + Far Cry New Dawn ${edition} Edition принимает HD совпавшего Double Pack при low`, () => {
     const title = pure._displayTitle(`Far Cry 5 + Far Cry New Dawn ${edition} Edition`);
     const queries = Array.from(pure._hdQueries(title));
     assert.deepEqual(queries, [
@@ -442,31 +444,19 @@ for (const edition of ['Ultimate', 'Complete']) {
       'Far Cry 5 Far Cry New Dawn',
     ]);
 
-    // Как и в сценарии Battlefield, ответ на первый запрос в журнале не зафиксирован.
     const [firstQuery, fallbackQuery] = queries;
     assert.equal(pure._hdAcceptCandidate(title, firstQuery, { cover: null }), false);
-    assert.equal(pure._hdAcceptCandidate(title, fallbackQuery, {
-      cover,
-      confidence: 'low',
-      matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack',
-    }), false);
-  });
-
-  test(`FORK-2: Far Cry ${edition} Edition принимает HD совпавшего Double Pack`, () => {
-    const title = pure._displayTitle(`Far Cry 5 + Far Cry New Dawn ${edition} Edition`);
     const response = { cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack' };
-    for (const query of pure._hdQueries(title)) {
-      assert.equal(pure._hdAcceptCandidate(title, query, response, false, true), true, query);
-    }
+    assert.equal(pure._hdAcceptCandidate(title, fallbackQuery, response), true);
   });
 }
 
-test('FORK-2: сверяет полные названия обеих игр и их порядок', () => {
+test('N-77: сверяет полные названия обеих игр и их порядок', () => {
   const title = 'Far Cry 5+Far Cry New Dawn: Ultimate Edition';
   const [, query] = pure._hdQueries(title);
   const matched = 'far cry 5 + Far Cry: New Dawn Double Pack';
   const response = { cover, confidence: 'low', matched };
-  assert.equal(pure._hdAcceptCandidate(title, query, response, false, true), true);
+  assert.equal(pure._hdAcceptCandidate(title, query, response), true);
   for (const other of [
     'Far Cry 5 + Far Cry 6 Double Pack',
     'Far Cry: New Dawn + Far Cry 5 Double Pack',
@@ -478,34 +468,34 @@ test('FORK-2: сверяет полные названия обеих игр и 
     'Far Cry 5 + Far Cry: New Dawn Triple Pack',
     'Far Cry 5 + Far Cry: New Dawn Double Pack Double Pack',
   ]) {
-    assert.equal(pure._hdAcceptCandidate(title, query, { ...response, matched: other }, false, true), false, other);
+    assert.equal(pure._hdAcceptCandidate(title, query, { ...response, matched: other }), false, other);
   }
   assert.equal(pure._hdAcceptCandidate(
-    'Far Cry 5 Far Cry New Dawn', query, response, false, true,
+    'Far Cry 5 Far Cry New Dawn', query, response,
   ), false);
   assert.equal(pure._hdAcceptCandidate(
-    'Far Cry 5 + Far Cry New Dawn Collector Edition', query, response, false, true,
+    'Far Cry 5 + Far Cry New Dawn Collector Edition', query, response,
   ), false);
-  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, cover: null }, false, true), false);
-  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, matched: null }, false, true), false);
-  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, confidence: 'medium' }, false, true), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, cover: null }), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, matched: null }), false);
+  assert.equal(pure._hdAcceptCandidate(title, query, { ...response, confidence: 'medium' }), false);
 });
 
-test('FORK-1 и FORK-2 управляют приёмом HD независимо', () => {
+test('Ч7: проверки издания и Double Pack включены всегда', () => {
   const editionTitle = 'Battlefield 6 Game of the Year Edition';
   const [, editionQuery] = pure._hdQueries(editionTitle);
-  const editionResponse = { cover, confidence: 'high', matched: 'Battlefield 6' };
+  assert.equal(pure._hdAcceptCandidate(editionTitle, editionQuery, {
+    cover, confidence: 'high', matched: 'Battlefield 6',
+  }), false);
+
   const bundleTitle = 'Far Cry 5 + Far Cry New Dawn Ultimate Edition';
   const [, bundleQuery] = pure._hdQueries(bundleTitle);
-  const bundleResponse = { cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack' };
-
-  for (const requireMatchingEdition of [false, true]) {
-    for (const allowMatchingDoublePack of [false, true]) {
-      const settings = [requireMatchingEdition, allowMatchingDoublePack];
-      assert.equal(pure._hdAcceptCandidate(editionTitle, editionQuery, editionResponse, ...settings), !requireMatchingEdition);
-      assert.equal(pure._hdAcceptCandidate(bundleTitle, bundleQuery, bundleResponse, ...settings), allowMatchingDoublePack);
-    }
-  }
+  assert.equal(pure._hdAcceptCandidate(bundleTitle, bundleQuery, {
+    cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack',
+  }), true);
+  assert.equal(pure._hdAcceptCandidate(bundleTitle, bundleQuery, {
+    cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry 6 Double Pack',
+  }), false, 'чужой сборник отклонён');
 });
 
 test('каркас: дополнительные функции доступны из контекста pure-load', () => {
@@ -1099,14 +1089,14 @@ test('Ч3: уже загруженный icon из превью не качае�
   assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
 });
 
-test('Ч3: старый _hdCoverUrl сохраняет прежнее поведение (флаги N-77 выключены)', async () => {
+test('Ч7: _hdCoverUrl тоже использует включённые проверки N-77', async () => {
   const title = 'Battlefield 6 Game of the Year Edition';
   installBrowser({ fetchHandler: () => ({
     status: 200,
     json: async () => ({ cover, confidence: 'high', matched: 'Battlefield 6' }),
   }) });
   const url = await internals._hdCoverUrl(title);
-  assert.equal(url, HD_FROM_COVER);
+  assert.equal(url, null);
 });
 
 
@@ -1539,6 +1529,75 @@ test('Ч5: файл пикера применяется к исходной иг
     restoreUi();
   }
 });
+
+// ── Ч7: пакет сторис и включение проверок N-77 ──────────────
+// Пакет читает сохранённый выбор по тому же ключу, что коллаж и сторис, и продолжает
+// обработку следующих игр после сбоя (битая сохранённая ссылка → тост → автоподбор).
+
+function stubBatchUi() {
+  evaluate(`globalThis.__batchUi = {
+      createElement: document.createElement, render: _stRenderTemplate,
+      qrEnsure: _stQrEnsure, qrMissing: _stQrMissing, redraw: _stRedrawCurrent, toast: showToast
+    };
+    globalThis.__batchSeen = []; globalThis.__batchClicks = 0; globalThis.__batchToasts = [];
+    _stMode = 'templates';
+    document.createElement = function(tag) {
+      if (tag === 'a') return { click() { globalThis.__batchClicks += 1; } };
+      return globalThis.__batchUi.createElement.call(document, tag);
+    };
+    _stRenderTemplate = function() {
+      globalThis.__batchSeen.push(_stG.map((e) => ({ title: e.title, imgUrl: e.imgUrl })));
+    };
+    _stQrEnsure = async function() {};
+    _stQrMissing = function() { return 0; };
+    _stRedrawCurrent = function() {};
+    showToast = function(m) { globalThis.__batchToasts.push(String(m)); };`);
+}
+
+function restoreBatchUi() {
+  evaluate(`document.createElement = globalThis.__batchUi.createElement;
+    _stRenderTemplate = globalThis.__batchUi.render; _stQrEnsure = globalThis.__batchUi.qrEnsure;
+    _stQrMissing = globalThis.__batchUi.qrMissing; _stRedrawCurrent = globalThis.__batchUi.redraw;
+    showToast = globalThis.__batchUi.toast; delete globalThis.__batchUi;`);
+}
+
+test('Ч7: пакет сторис читает сохранённую ссылку и продолжает после сбоя', async () => {
+  const BAD = 'https://api.poigraem.shop/image/covers/broken-bf6.jpg';
+  const FC_SAVED = 'https://api.poigraem.shop/image/covers/saved-fc.jpg';
+  const FC_ICON = 'https://api.poigraem.shop/image/covers/fc.jpg';
+  const fc = { id: 2, title: 'Far Cry 5', _platform: 'PS5' };
+  const b = installBrowser({
+    storageData: {
+      [choiceStoreKey(BF6)]: JSON.stringify({ url: BAD, ts: 1 }),
+      [choiceStoreKey(fc)]: JSON.stringify({ url: FC_SAVED, ts: 1 }),
+    },
+    imageOptions: { load: (src) => (src === BAD ? 'error' : 'load') },
+  });
+  stubBatchUi();
+  const batchGames = [
+    { id: 1, title: 'Battlefield 6', _platform: 'PS5', _sel: true, priceRUB: 4990, icon: ICON,
+      _coverSrc: 'https://api.poigraem.shop/image/covers/unknown.jpg', _custom: false },
+    { id: 2, title: 'Far Cry 5', _platform: 'PS5', _sel: true, priceRUB: 3990, icon: FC_ICON,
+      _coverSrc: '', _custom: false },
+  ];
+  evaluate(`globalThis.__oldGames = games; games = ${JSON.stringify(batchGames)};`);
+  try {
+    await internals.downloadStoryBatch();
+    const seen = evaluate('globalThis.__batchSeen');
+    assert.equal(seen.length, 2, 'обе игры прошли рендер');
+    assert.equal(seen[0][0].imgUrl, ICON, 'битая сохранённая — автоподбор icon');
+    assert.equal(seen[1][0].imgUrl, FC_SAVED, 'вторая игра взяла сохранённую ссылку');
+    assert.equal(evaluate('globalThis.__batchClicks'), 2);
+    assert.equal(b.network.calls.length, 0, 'IGDB не дёргался');
+    assert.ok(evaluate('globalThis.__batchToasts.some((m) => /Сохранённая обложка/.test(m))'),
+      'о битой сохранённой ссылке сказано тостом');
+    assert.ok(b.images.requests.some((r) => r.src === FC_SAVED));
+  } finally {
+    evaluate('games = globalThis.__oldGames; delete globalThis.__oldGames;');
+    restoreBatchUi();
+  }
+});
+
 
 // ── Ч6: запоминание и сброс из пикера ───────────────────────
 // Выбор из пикера сохраняется в Ч4 после успешной загрузки; последняя замена побеждает,

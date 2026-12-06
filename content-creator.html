@@ -2059,10 +2059,6 @@ function _hdQueries(title){
   const editionTitle=_cleanEditionTitle(title);
   return [consoleTitle, editionTitle===consoleTitle ? '' : editionTitle].filter(Boolean);
 }
-// FORK-1: при включении заменяем обложку отдельного издания только при совпадении игры и издания.
-const _HD_REQUIRE_MATCHING_EDITION=false;
-// FORK-2: при включении принимаем low для Double Pack, если совпали обе игры сборника.
-const _HD_ALLOW_MATCHING_DOUBLE_PACK=false;
 function _hdEdition(title){
   if(typeof title!=='string'||title.includes('+')) return null;
   const name=_hdPlain(_editionAfterTitle(title)).toLowerCase().replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
@@ -2083,27 +2079,22 @@ function _hdDoublePackMatches(title, matched){
     && requested.every((name,i)=>name && name===found[i]);
 }
 // Отображаемое название сохраняет сведения об издании и играх в сборнике.
-function _hdAcceptCandidate(title, q, j,
-    requireMatchingEdition=_HD_REQUIRE_MATCHING_EDITION,
-    allowMatchingDoublePack=_HD_ALLOW_MATCHING_DOUBLE_PACK){
-  const matchingDoublePack=allowMatchingDoublePack && j?.cover && j.confidence==='low'
-    && _hdDoublePackMatches(title,j.matched);
+// Проверки издания и Double Pack (бывшие FORK-1/2 карточки N-77) включены всегда:
+// их получает только IGDB-поиск для игры без _coverSrc, когда магазин не дал исходник.
+function _hdAcceptCandidate(title, q, j){
+  const matchingDoublePack=!!(j?.cover && j.confidence==='low'
+    && _hdDoublePackMatches(title,j.matched));
   if(!matchingDoublePack&&!_hdAccept(q,j)) return false;
-  if(!requireMatchingEdition) return true;
   const requested=_hdEdition(title);
   if(!requested) return true;
   const found=_hdEdition(j.matched);
   return !!found && requested.game===found.game && requested.edition===found.edition;
 }
-// Один проход поиска IGDB. Общий для старых вызовов (_hdCoverUrl), нового автоподбора
-// (_hdPickCover) и аудита каталога: аудит передаёт свой retry-обработчик через opts.search,
+// Один проход поиска IGDB. Общий для _hdCoverUrl, нового автоподбора (_hdPickCover)
+// и аудита каталога: аудит передаёт свой retry-обработчик через opts.search,
 // чтобы не заводить второй алгоритм выбора. Возвращает {url, tries} — попытки нужны отчёту.
-// opts.requireMatchingEdition / allowMatchingDoublePack по умолчанию берут старые константы
-// N-77, новый путь передаёт true явно.
 async function _hdCoverSearch(title, opts){
   const o=opts||{};
-  const requireMatchingEdition=o.requireMatchingEdition!==undefined?!!o.requireMatchingEdition:_HD_REQUIRE_MATCHING_EDITION;
-  const allowMatchingDoublePack=o.allowMatchingDoublePack!==undefined?!!o.allowMatchingDoublePack:_HD_ALLOW_MATCHING_DOUBLE_PACK;
   const search=typeof o.search==='function'?o.search:null;
   if(!title) return {url:null,tries:[]};
   const tries=[];
@@ -2122,7 +2113,7 @@ async function _hdCoverSearch(title, opts){
     const row={q,confidence:lastConf,matched:lastMatched,cover:!!(j&&j.cover)};
     if(j&&j.error) row.error=j.error;
     tries.push(row);
-    if(_hdAcceptCandidate(title,q,j,requireMatchingEdition,allowMatchingDoublePack)){
+    if(_hdAcceptCandidate(title,q,j)){
       jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
       const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
       return {url:`${API}/igdb/img?url=${encodeURIComponent(big)}`,tries};
@@ -2444,10 +2435,10 @@ async function _hdPickCover(g, opts){
       metrics:(res&&res.metrics)||null,coverSrc}));
   }
   if(!displayTitle) return finish(Object.assign({},base,{reason:'no-title',source:'icon',tries:[]}));
-  // Новый путь: проверки издания и Double Pack N-77 включены явно; аудит может подставить
-  // свой retry-обработчик search, алгоритм выбора остаётся один и тот же.
-  const found=await _hdCoverSearch(displayTitle,{requireMatchingEdition:true,
-    allowMatchingDoublePack:true,search:pick('search',null)});
+  // Ветка игры без исходника магазина: IGDB-поиск с всегда включёнными проверками
+  // издания и Double Pack; аудит может подставить свой retry-обработчик search,
+  // алгоритм выбора остаётся один и тот же.
+  const found=await _hdCoverSearch(displayTitle,{search:pick('search',null)});
   const tries=found.tries||[];
   if(!found.url) return finish(Object.assign({},base,{reason:'search-miss',source:'icon',tries}));
   // HD из поиска меняем только после успешной загрузки: не доехал — остаётся icon.
@@ -5104,14 +5095,25 @@ async function downloadStoryBatch(){
   try{
   await document.fonts.ready;
   for(const g of list){
-    const entry={id:g.id,_gameUrl:_stGameUrl(g),title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom};
-    // CC-2: как в интерактивном openStory — тянем HD-обложку из IGDB, icon (440px) остаётся фолбэком.
-    // Для своих товаров (custom) IGDB не дёргаем — там только игры, прилетит чужая обложка.
+    const entry={id:g.id,_gameUrl:_stGameUrl(g),_mk:g.id!=null?_gameMatchKey(g):null,title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom,_cover:_coverMeta(g)};
+    // Общий выбор обложки Ч3–Ч4: сохранённый ручной выбор, затем HD исходника магазина,
+    // затем IGDB-поиск только без _coverSrc; свой товар (custom) не трогаем.
+    // Битый сохранённый выбор сам покажет тост и вернётся к автоподбору.
     const iconUrl=entry.imgUrl;
-    const hd=entry.custom?null:await _hdCoverUrl(entry.title);
-    const primary=hd||iconUrl;
+    const meta=entry._cover;
+    let pick=null;
+    if(!entry.custom){
+      try{
+        pick=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+          title:meta.title||entry.title,displayTitle:entry.title,custom:false,
+          currentUrl:entry.imgUrl,matchKey:meta.matchKey,stage:'story_batch'});
+      }catch(e){ jError('story_batch_hd',e.message,{title:entry.title}); }
+    }
+    const primary=(pick&&pick.url)||iconUrl;
+    const preloaded=pick&&pick.img&&pick.url===primary?pick.img:null;
     await new Promise(resolve=>{
       if(!primary){resolve();return;}
+      if(preloaded){entry.imgEl=preloaded;entry.imgUrl=primary;resolve();return;}
       const tryLoad=(url,fallback)=>{
         const img=new Image();img.crossOrigin='anonymous';
         img.onload=()=>{entry.imgEl=img;entry.imgUrl=url;resolve();};
