@@ -57,6 +57,11 @@ const internals = evaluate(`({
   _stUpgradeSlotHD: typeof _stUpgradeSlotHD === 'function' ? _stUpgradeSlotHD : undefined,
   _pickerApply: typeof _pickerApply === 'function' ? _pickerApply : undefined,
   _pickerFromFile: typeof _pickerFromFile === 'function' ? _pickerFromFile : undefined,
+  _pickerResetChoice: typeof _pickerResetChoice === 'function' ? _pickerResetChoice : undefined,
+  _pickerSyncReset: typeof _pickerSyncReset === 'function' ? _pickerSyncReset : undefined,
+  _pickerChoiceKey: typeof _pickerChoiceKey === 'function' ? _pickerChoiceKey : undefined,
+  _coverRestoreAuto: typeof _coverRestoreAuto === 'function' ? _coverRestoreAuto : undefined,
+  _coverChoiceSaveFromSlot: typeof _coverChoiceSaveFromSlot === 'function' ? _coverChoiceSaveFromSlot : undefined,
   _covInitSlot: typeof _covInitSlot === 'function' ? _covInitSlot : undefined,
   _covAwaitIcon: typeof _covAwaitIcon === 'function' ? _covAwaitIcon : undefined,
   _covIconDone: typeof _covIconDone === 'function' ? _covIconDone : undefined,
@@ -1531,6 +1536,124 @@ test('Ч5: файл пикера применяется к исходной иг
       _pickerApply(${JSON.stringify(KEPT)}, globalThis.__anchor2);`);
     assert.equal(evaluate('_stG[1].imgUrl'), MANUAL);
   } finally {
+    restoreUi();
+  }
+});
+
+// ── Ч6: запоминание и сброс из пикера ───────────────────────
+// Выбор из пикера сохраняется в Ч4 после успешной загрузки; последняя замена побеждает,
+// сброс во время незавершённого JPEG-кодирования отменяет запись, а отказ хранилища
+// оставляет выбранную картинку в текущем слоте.
+
+test('Ч6: две быстрые замены — в хранилище остаётся последняя', async () => {
+  const b = installBrowser({ imageOptions: { load: () => 'manual' } });
+  stubUi();
+  try {
+    setStorySlots([storySlot()]);
+    evaluate(`_pickerTarget = 'story'; _pickerSlot = 0; _pickerSlotObj = _stG[0]; _pickerSource = 'store'; _pickerTitle = 'Battlefield 6';`);
+    const A = 'https://api.poigraem.shop/image/covers/pick-a.jpg';
+    const B = 'https://api.poigraem.shop/image/covers/pick-b.jpg';
+    evaluate(`_pickerApply(${JSON.stringify(A)});`);
+    const reqA = b.images.requests[b.images.requests.length - 1];
+    evaluate(`_pickerApply(${JSON.stringify(B)});`);
+    const reqB = b.images.requests[b.images.requests.length - 1];
+    assert.notEqual(reqA, reqB);
+
+    reqB.width = reqB.naturalWidth = 300; reqB.height = reqB.naturalHeight = 400;
+    reqB.onload();
+    reqA.width = reqA.naturalWidth = 300; reqA.height = reqA.naturalHeight = 400;
+    reqA.onload();
+
+    await waitFor(() => internals._coverChoiceGet(BF6) != null);
+    assert.equal(internals._coverChoiceGet(BF6).url, B);
+    assert.equal(evaluate('_stG[0].imgUrl'), B);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('Ч6: сброс во время незавершённого сохранения отменяет запись', async () => {
+  let dataLoads = 0;
+  const b = installBrowser({
+    canvases: createCanvases(),
+    imageOptions: {
+      load: (src) => {
+        if (String(src).startsWith('data:')) { dataLoads++; return dataLoads === 1 ? 'load' : 'manual'; }
+        return 'load';
+      },
+      width: 2000,
+      height: 3000,
+    },
+  });
+  stubUi();
+  evaluate(`globalThis.__stLoadImgs = _stLoadImgs; globalThis.__stUp = _stUpgradeSlotHD;
+    _stLoadImgs = () => {}; _stUpgradeSlotHD = () => {};`);
+  try {
+    setStorySlots([storySlot()]);
+    evaluate(`_pickerTarget = 'story'; _pickerSlot = 0; _pickerSlotObj = _stG[0]; _pickerSource = 'file'; _pickerTitle = 'Battlefield 6';`);
+    evaluate(`_pickerApply('data:image/png;base64,AAAA');`);
+    await waitFor(() => b.images.requests.length >= 2);
+
+    evaluate('_pickerResetChoice();');
+    const decode = b.images.requests[1];
+    decode.width = decode.naturalWidth = 2000;
+    decode.height = decode.naturalHeight = 3000;
+    decode.onload();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(internals._coverChoiceGet(BF6), null);
+  } finally {
+    evaluate('_stLoadImgs = globalThis.__stLoadImgs; _stUpgradeSlotHD = globalThis.__stUp; delete globalThis.__stLoadImgs; delete globalThis.__stUp;');
+    restoreUi();
+  }
+});
+
+test('Ч6: отказ записи — тост, выбранная обложка остаётся в слоте', async () => {
+  const storage = createStorage({}, { failWrites: true });
+  installBrowser({ storage, imageOptions: { load: () => 'load' } });
+  stubUi();
+  const toasts = captureToasts();
+  try {
+    setStorySlots([storySlot()]);
+    evaluate(`_pickerTarget = 'story'; _pickerSlot = 0; _pickerSlotObj = _stG[0]; _pickerSource = 'igdb'; _pickerTitle = 'Battlefield 6';`);
+    const URL_ = 'https://images.igdb.com/igdb/image/upload/t_1080p/co1.jpg';
+    evaluate(`_pickerApply(${JSON.stringify(URL_)});`);
+    await waitFor(() => toasts.all().length > 0);
+
+    assert.equal(evaluate('_stG[0].imgUrl'), URL_);
+    assert.equal(evaluate('_stG[0]._replaced'), true);
+    assert.match(toasts.last(), /сохранить/i);
+    assert.equal(internals._coverChoiceGet(BF6), null);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('Ч6: сброс убирает запись только этой игры и снимает ручную защиту', async () => {
+  const SAVED = 'https://api.poigraem.shop/image/covers/bf6-saved.jpg';
+  const OTHER = 'https://api.poigraem.shop/image/covers/fc-saved.jpg';
+  const farCry = { id: 2, title: 'Far Cry 5', _platform: 'PS5' };
+  installBrowser({
+    storageData: {
+      [choiceStoreKey(BF6)]: JSON.stringify({ url: SAVED, ts: 1 }),
+      [choiceStoreKey(farCry)]: JSON.stringify({ url: OTHER, ts: 1 }),
+    },
+    imageOptions: { load: () => 'load' },
+  });
+  stubUi();
+  evaluate(`globalThis.__stLoadImgs = _stLoadImgs; globalThis.__stUp = _stUpgradeSlotHD; globalThis.__stUpCalls = 0;
+    _stLoadImgs = () => {}; _stUpgradeSlotHD = () => { globalThis.__stUpCalls++; };`);
+  try {
+    setStorySlots([storySlot({ _replaced: true })]);
+    evaluate(`_pickerTarget = 'story'; _pickerSlot = 0; _pickerSlotObj = _stG[0];`);
+    evaluate('_pickerResetChoice();');
+
+    assert.equal(internals._coverChoiceGet(BF6), null);
+    assert.equal(internals._coverChoiceGet(farCry).url, OTHER);
+    assert.equal(evaluate('_stG[0]._replaced'), false);
+    assert.equal(evaluate('globalThis.__stUpCalls'), 1);
+  } finally {
+    evaluate('_stLoadImgs = globalThis.__stLoadImgs; _stUpgradeSlotHD = globalThis.__stUp; delete globalThis.__stLoadImgs; delete globalThis.__stUp; delete globalThis.__stUpCalls;');
     restoreUi();
   }
 });

@@ -531,6 +531,9 @@
       </div>
       <div id="cc-ps-results" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(80px,1fr));gap:6px;max-height:300px;overflow-y:auto"></div>
     </div>
+    <div style="display:flex;justify-content:flex-end;padding:8px 12px;border-top:1px solid var(--border)">
+      <button id="cc-picker-reset" onclick="_pickerResetChoice()" style="display:none;background:rgba(240,160,32,.12);border:1px solid rgba(240,160,32,.4);color:var(--accent);border-radius:5px;padding:4px 10px;font-size:11px;cursor:pointer" title="Убрать запомненную обложку этой игры и вернуть автоподбор">↺ Вернуть автоподбор</button>
+    </div>
   </div>
 </div>
 
@@ -4417,10 +4420,13 @@ let _pickerUrls={store:[],igdb:[],ps:[]};
 let _pickerSource='';   // откуда взята обложка: store/igdb/ps/file — для журнала
 function _pickerPick(tab,i){const u=(_pickerUrls[tab]||[])[i];if(u==null)return;_pickerSource=tab;_pickerApply(u);}
 let _pickerTitle='';
+let _pickerSlotObj=null; // слот на момент открытия: перестановка не должна сменить игру
 function _openPicker(target,i,title){
   _pickerTarget=target;
   _pickerSlot=i;
   _pickerTitle=title||'';
+  const list=target==='story'?_stG:collageCovers;
+  _pickerSlotObj=list[i]||null;
   document.getElementById('cc-picker-title').textContent='Обложка: '+(title||'').slice(0,28);
   const psQ=document.getElementById('cc-ps-q');if(psQ)psQ.value=_pickerTitle;
   const igdbQ=document.getElementById('cc-igdb-q');if(igdbQ)igdbQ.value=_pickerTitle;
@@ -4428,6 +4434,7 @@ function _openPicker(target,i,title){
   document.getElementById('cc-igdb-results').innerHTML='';
   const el=document.getElementById('cc-img-picker');
   el.style.display='flex';
+  _pickerSyncReset();
   _pickerTab('store');
 }
 function _stPickImg(i){_openPicker('story',i,_stG[i]?.title);}
@@ -4444,6 +4451,106 @@ function _pickerTab(tab){
   if(tab==='store') _pickerRenderStore('');
   if(tab==='ps'){const ti=document.getElementById('cc-ps-token');if(ti)ti.value=localStorage.getItem('cc_admin_token')||'';}
 }
+// ── Постоянный ручной выбор из пикера (Ч6) ──────────────────
+// Пикер (магазин/IGDB/PS Store/файл) не только меняет картинку в текущем слоте, но и
+// запоминает выбор в localStorage по устойчивому ключу игры (_coverChoiceSet, Ч4).
+// Запись привязана к версии выбора слота и к «поколению» ключа: две быстрые замены не
+// оставляют в хранилище первую, а сброс во время незавершённого JPEG-кодирования отменяет
+// устаревшую запись. Перетаскивание прямо на холст остаётся локальным (FORK-1).
+const _coverChoiceGen=new Map();
+const _coverChoiceWrites=new Map();
+function _coverChoiceGenOf(key){ return _coverChoiceGen.get(key)||0; }
+function _coverChoiceBumpGen(key){ const n=_coverChoiceGenOf(key)+1; _coverChoiceGen.set(key,n); return n; }
+// Сохранить выбор слота после успешной загрузки картинки. Если за время чтения/кодирования
+// слот заменили (выросла _ver) или запись сбросили (выросло поколение) — ничего не пишем.
+function _coverChoiceSaveFromSlot(target,slotObj,ver,url,matchKey){
+  const key=matchKey||null;
+  if(!key) return Promise.resolve({ok:false,reason:'key'});
+  const list=target==='story'?_stG:collageCovers;
+  const gen=_coverChoiceGenOf(key);
+  const prev=_coverChoiceWrites.get(key)||Promise.resolve();
+  const task=prev.catch(()=>{}).then(()=>{
+    if(_coverChoiceGenOf(key)!==gen) return {ok:false,reason:'stale'};
+    if(!_covStill(list,slotObj,ver)) return {ok:false,reason:'stale'};
+    return _coverChoiceSet(null,url,key).then(res=>{
+      // Сброс случился, пока data: кодировалось, — устаревшую запись убираем.
+      if(_coverChoiceGenOf(key)!==gen){
+        try{ localStorage.removeItem(COVER_CHOICE_PREFIX+key); }catch(e){}
+        return {ok:false,reason:'stale'};
+      }
+      return res;
+    });
+  });
+  _coverChoiceWrites.set(key,task);
+  task.then(()=>{},()=>{}).then(()=>{ if(_coverChoiceWrites.get(key)===task) _coverChoiceWrites.delete(key); });
+  return task;
+}
+// Слот, для которого открыт пикер сейчас. _pickerSlotObj переживает перестановку (ищем по
+// _uid), но если его уже нет в списке — откатываемся к индексу открытия.
+function _pickerSlotNow(){
+  const list=_pickerTarget==='story'?_stG:collageCovers;
+  if(_pickerSlotObj){
+    const i=_covFind(list,_pickerSlotObj);
+    if(i>=0) return {list,slot:list[i],index:i};
+  }
+  return {list,slot:list[_pickerSlot]||null,index:_pickerSlot};
+}
+function _pickerChoiceKey(){
+  const {slot}=_pickerSlotNow();
+  const meta=(slot&&slot._cover)||{};
+  return meta.matchKey||null;
+}
+function _pickerSyncReset(){
+  const btn=document.getElementById('cc-picker-reset');
+  if(!btn) return;
+  const key=_pickerChoiceKey();
+  btn.style.display=(key&&_coverChoiceHas(null,key))?'inline-block':'none';
+}
+// «↺ Вернуть автоподбор»: удаляем запись только этой игры, снимаем защиту ручной замены и
+// заново запускаем автоподбор текущего слота. Крестик очистки слота запись не трогает.
+function _pickerResetChoice(){
+  const key=_pickerChoiceKey();
+  if(!key) return;
+  const target=_pickerTarget;
+  const {slot}=_pickerSlotNow();
+  _coverChoiceBumpGen(key); // отменяем незавершённые сохранения этой игры
+  if(!_coverChoiceClear(null,key)) return; // тост уже показан
+  _pickerSyncReset();
+  if(slot) _coverRestoreAuto(target,slot);
+}
+// Вернуть слоту лёгкую обложку и перезапустить фоновый HD-апгрейд без ручной защиты.
+function _coverRestoreAuto(target,slot){
+  if(!slot) return;
+  const meta=slot._cover||{};
+  const baseUrl=_safeImgUrl(_igdbOriginal(meta.icon||meta.featured||null))||null;
+  if(target==='story'){
+    _covBump(slot);
+    slot._replaced=false;
+    slot._hdDone=false;
+    slot.imgUrl=baseUrl;
+    slot.imgEl=null;
+    _stBuildGameList();
+    _stLoadImgs();
+    const idx=_stG.indexOf(slot);
+    if(idx>=0) _stUpgradeSlotHD(idx);
+    return;
+  }
+  const idx=_covFind(collageCovers,slot);
+  _covBump(slot);
+  slot._replaced=false;
+  slot._hdDone=false;
+  slot.img=baseUrl;
+  slot.imgEl=null;
+  slot.transform={ox:0,oy:0,scale:1};
+  // HD-апгрейд запускаем после лёгкой картинки: иначе её поздний onload мог бы подменить
+  // уже загруженный HD в imgEl (loadImgEl не сверяет src, только версию слота).
+  if(idx>=0&&baseUrl){
+    loadImgEl(idx,baseUrl,()=>{renderCollageSlots();previewCollage();_collageUpgradeSlot(slot);});
+  } else {
+    _collageUpgradeSlot(slot);
+  }
+  renderCollageSlots();previewCollage();
+}
 function _pickerApply(url,anchor){
   if(_pickerSlot<0) return;
   const target=anchor?anchor.target:_pickerTarget;
@@ -4455,29 +4562,40 @@ function _pickerApply(url,anchor){
   const slotIndex=_covFind(list,slotObj);
   // Замена обложки руками — прямой сигнал, что автоподбор (снапшот + IGDB HD)
   // не сработал: видно, у каких игр и через какую вкладку человек её ищет.
+  // Содержимое файла (data:) не пишем — только признак isData.
   jEvent('cover_replace',{target,slot:slotIndex>=0?slotIndex:_pickerSlot,title:(anchor&&anchor.title)||_pickerTitle||null,
     source:_pickerSource||'unknown',isData:String(url||'').startsWith('data:')});
+  const matchKey=(slotObj&&slotObj._cover&&slotObj._cover.matchKey)||null;
   if(target==='collage'){
     const i=_covFind(collageCovers,slotObj);
     const slot=i>=0?collageCovers[i]:collageCovers[_pickerSlot];
     if(!slot) return;
-    _covBump(slot);
+    const ver=_covBump(slot);
     slot._replaced=true;
     slot.img=url;
     slot.transform={ox:0,oy:0,scale:1};
-    loadImgEl(i>=0?i:collageCovers.indexOf(slot),url,()=>{renderCollageSlots();previewCollage();});
+    loadImgEl(i>=0?i:collageCovers.indexOf(slot),url,()=>{
+      renderCollageSlots();previewCollage();
+      // Сохраняем только после успешной загрузки и если слот не заменили новее.
+      if(slot.imgEl&&_covStill(collageCovers,slot,ver)){
+        _coverChoiceSaveFromSlot('collage',slot,ver,url,matchKey).then(()=>_pickerSyncReset());
+      }
+    });
     _closePicker();
     return;
   }
   // Слот берём сейчас, а не в onload: пока картинка грузится, пикер могут открыть для другого слота
   const g=slotObj;
   if(!g) return;
-  _covBump(g);
+  const ver=_covBump(g);
   g._replaced=true;
   g.imgUrl=url;
-  const ver=g._ver;
   const img=new Image();img.crossOrigin='anonymous';
-  img.onload=()=>{if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;g.imgEl=img;_stBuildGameList();_stRedrawCurrent();};
+  img.onload=()=>{
+    if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;
+    g.imgEl=img;_stBuildGameList();_stRedrawCurrent();
+    _coverChoiceSaveFromSlot('story',g,ver,url,matchKey).then(()=>_pickerSyncReset());
+  };
   img.onerror=()=>{if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;g.imgEl=null;_stBuildGameList();_stRedrawCurrent();};
   img.src=url;
   _closePicker();
