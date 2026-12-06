@@ -2457,6 +2457,51 @@ async function _hdPickCover(g, opts){
   return finish({url:found.url,img:hdImg,reason:'search',source:'search',base:baseUrl,
     title:displayTitle,coverSrc:null,kind:null,metrics:null,tries});
 }
+// ── Привязка асинхронного HD к исходному слоту ─────────────
+// Слоты коллажа и сторис переносят _uid/_ver. _uid переезжает вместе с игрой через
+// swapSlots/reorder (shallow copy сохраняет поле), _ver растёт при ручной замене, очистке и
+// закрытии: поздний ответ автоподбора не имеет права вернуть старую картинку в уже
+// изменённый слот. Ищем слот по _uid, а не по индексу: индексы меняются перестановкой.
+let _covUidSeq=0;
+function _covInitSlot(slot){
+  if(!slot) return slot;
+  slot._uid=++_covUidSeq;
+  slot._ver=slot._ver||0;
+  if(!slot._iconReady) slot._iconReady=new Promise(res=>{slot._iconDone=res;});
+  return slot;
+}
+function _covAwaitIcon(slot){
+  return slot&&slot._iconReady?slot._iconReady:Promise.resolve();
+}
+function _covIconDone(slot){
+  if(!slot) return;
+  const done=slot._iconDone;
+  slot._iconDone=null;
+  if(done) done();
+}
+function _covBump(slot){
+  if(!slot) return 0;
+  slot._ver=(slot._ver||0)+1;
+  return slot._ver;
+}
+function _covFind(list,slot){
+  if(!slot||slot._uid==null||!Array.isArray(list)) return -1;
+  return list.findIndex(x=>x&&x._uid===slot._uid);
+}
+// Слот всё ещё тот же (по _uid) и не менялся с момента ver. Возвращает его текущую копию.
+function _covStill(list,slot,ver){
+  const i=_covFind(list,slot);
+  if(i<0) return null;
+  const cur=list[i];
+  return (cur._ver||0)===(ver||0)?cur:null;
+}
+// Исходные данные обложки каталога для слотов. Название — исходное (до _displayTitle),
+// ключ — устойчивый _gameMatchKey: и то и другое не зависит от индекса и подписи в кадре.
+function _coverMeta(g){
+  g=g||{};
+  return {icon:g.icon||'',featured:g.featuredImg||'',coverSrc:g._coverSrc||'',
+    title:g.title||'',matchKey:_coverChoiceKey(g),platform:g._platform||'',key:g.key||''};
+}
 let collageCovers=[];
 let _previewCells=[];
 let _prevDrag={active:false,idx:-1,lx:0,ly:0};
@@ -2488,13 +2533,17 @@ function openCollage(){
   jChainNew('collage');
   jEvent('used',Object.assign({feature:'openCollage',mode:_collageMode,layout:_collageLayout,bgStyle:_collageBgStyle,logoShape:_logoShape,dropped:all.length-sel.length},jSelSnapshot(sel)));
   _preloadCollageLogo();
-  collageCovers=sel.map(g=>({title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount,img:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null)),imgEl:null,transform:null,custom:!!g._custom}));
+  collageCovers=sel.map(g=>_covInitSlot({title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount,img:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null)),imgEl:null,transform:null,custom:!!g._custom,_cover:_coverMeta(g)}));
   _updateLayoutRadios(collageCovers.length);
   let loaded=0;
-  collageCovers.forEach((c,i)=>{if(c.img){loadImgEl(i,c.img,()=>{loaded++;renderCollageSlots();if(loaded===collageCovers.filter(x=>x.img).length)previewCollage();});}});
-  // Фоновый апгрейд до HD: подменяем на крупную обложку, если IGDB её нашёл и слот не тронут вручную
-  // Адрес слота меняем на HD только когда HD загрузился: не доехал — остаётся лёгкая обложка, а не пустой слот
-  collageCovers.forEach((c,i)=>{if(c.custom)return;const orig=c.img;_hdCoverUrl(c.title).then(hd=>{if(!hd)return;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{const hit=collageCovers.filter(x=>x.img===orig&&x.title===c.title);if(!hit.length)return;hit.forEach(x=>{x.img=hd;x.imgEl=img;});renderCollageSlots();previewCollage();};img.onerror=()=>_imgFail('collage_preview',hd,{slot:i,title:c.title,hd:true});img.src=hd;});});
+  const withImg=collageCovers.filter(x=>x.img).length;
+  collageCovers.forEach((c,i)=>{
+    if(!c.img){_covIconDone(c);return;}
+    loadImgEl(i,c.img,()=>{loaded++;_covIconDone(c);renderCollageSlots();if(loaded===withImg)previewCollage();});
+  });
+  // Фоновый апгрейд до HD единым автоподбором Ч3–Ч4 (сохранённый выбор → исходник магазина →
+  // IGDB-поиск только без _coverSrc). Адрес слота меняем лишь после успешной загрузки.
+  collageCovers.forEach(c=>{_collageUpgradeSlot(c);});
   renderCollageSlots();resetCanvas();_selSlot=-1;
   document.getElementById('coll-mode-covers').style.background=_collageMode==='covers'?'var(--blue)':'transparent';
   document.getElementById('coll-mode-cards').style.background=_collageMode==='cards'?'var(--blue)':'transparent';
@@ -2510,6 +2559,29 @@ function openCollage(){
   const bcEl=document.getElementById('cc-bg-color');if(bcEl)bcEl.value=_bgColor;
   _collSyncFrameCtl();
   document.fonts.ready.then(()=>{if(document.getElementById('coll-modal').classList.contains('open'))redrawPreview();});
+}
+// Фоновый апгрейд одного слота коллажа. Замыкаемся на слот (_uid), а не на индекс: перестановка
+// слотов не должна отдать ответ чужой игре. Ручная замена/очистка за это время поднимает _ver.
+async function _collageUpgradeSlot(slot){
+  if(!slot||slot.custom||slot._hdDone) return;
+  slot._hdDone=true;
+  const ver=slot._ver||0;
+  try{ await _covAwaitIcon(slot); }catch(e){}
+  const ready=_covStill(collageCovers,slot,ver);
+  if(!ready) return;
+  const meta=ready._cover||{};
+  let res=null;
+  try{
+    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+      title:meta.title,displayTitle:ready.title,custom:!!ready.custom,replaced:!!ready._replaced,
+      currentUrl:ready.img,iconImg:ready.imgEl||null,matchKey:meta.matchKey,stage:'collage_preview'});
+  }catch(e){ jError('collage_hd',e.message,{title:ready.title}); return; }
+  const cur=_covStill(collageCovers,slot,ver);
+  if(!cur||cur._replaced) return;
+  if(res&&res.img&&res.url&&res.url!==cur.img){
+    cur.img=res.url; cur.imgEl=res.img;
+    renderCollageSlots(); previewCollage();
+  }
 }
 function renderCollageSlots(){
   document.getElementById('coll-covers').innerHTML=collageCovers.map((c,i)=>`<div style="display:flex;flex-direction:column;gap:4px"><div style="position:relative;aspect-ratio:3/4"><canvas id="sc-${i}" style="display:block;width:100%;height:100%;border-radius:7px;border:2px solid ${c.imgEl?(_selSlot===i?'var(--accent)':'var(--blue)'):'var(--border)'};cursor:${c.imgEl?'grab':'pointer'};background:#0e0e1c"></canvas>${!c.imgEl?`<div onclick="collagePickImg(${i})" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;pointer-events:all"><div style="font-size:20px;margin-bottom:2px">📂</div><div style="font-size:8px;color:var(--muted)">Загрузить</div></div>`:`<div onclick="clearCover(${i})" style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,.7);border-radius:50%;width:18px;height:18px;display:flex;align-items:center;justify-content:center;font-size:10px;cursor:pointer;z-index:3">✕</div>`}</div><div style="font-size:8px;color:var(--muted);text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">${esc(c.title.length>14?c.title.slice(0,12)+'…':c.title)}</div><button onclick="collagePickImg(${i})" style="display:block;width:100%;text-align:center;font-size:9px;color:var(--blue);background:rgba(0,112,209,.1);border:1px solid rgba(0,112,209,.2);border-radius:3px;padding:3px;cursor:pointer">${c.imgEl?'🔄 Сменить':'🖼 Загрузить'}</button></div>`).join('');
@@ -2573,12 +2645,12 @@ function drawSlot(i){const canvas=document.getElementById(`sc-${i}`);if(!canvas)
 function zoomSlot(i,d){initT(i);collageCovers[i].transform.scale=Math.max(.2,Math.min(5,collageCovers[i].transform.scale+d));drawSlot(i);redrawPreview();
   // Схлопнуто: колесо мыши и pinch шлют это десятками раз за жест.
   jAgg('slotzoom'+i,'slot_transform',{slot:i,what:'zoom',title:collageCovers[i]?.title},undefined,+collageCovers[i].transform.scale.toFixed(2),1200);}
-function clearCover(i){jEvent('used',{feature:'clearCover',slot:i,title:collageCovers[i]?.title});collageCovers[i].img=null;collageCovers[i].imgEl=null;collageCovers[i].transform=null;if(_selSlot===i){_selSlot=-1;}_updateSlotBar();renderCollageSlots();resetCanvas();}
-function handleCDrop(i,e){const f=e.dataTransfer?.files?.[0];if(!f||!f.type.startsWith('image/')) return;const r=new FileReader();r.onload=ev=>{collageCovers[i].img=ev.target.result;collageCovers[i].transform={ox:0,oy:0,scale:1};loadImgEl(i,ev.target.result,()=>{renderCollageSlots();previewCollage();});};r.readAsDataURL(f);}
-// Картинка достаётся слотам, которые ждут именно её (x.img===src), а не слоту i: пока она грузилась,
-// слот могли сменить в пикере (поздняя не перетрёт выбранную) или переставить местами (swapSlots
-// пересобирает объекты). cb зовём всегда — на нём держится счётчик загрузок openCollage.
-function loadImgEl(i,src,cb){const img=new Image();if(!src.startsWith('data:'))img.crossOrigin='anonymous';const put=el=>{const hit=collageCovers.filter(x=>x.img===src);hit.forEach(x=>x.imgEl=el);return hit;};img.onload=()=>{put(img);if(cb)cb();};img.onerror=()=>{const hit=put(null);if(hit.length)_imgFail('collage_preview',src,{slot:i,title:hit[0].title});if(cb)cb();};img.src=src;}
+function clearCover(i){jEvent('used',{feature:'clearCover',slot:i,title:collageCovers[i]?.title});const slot=collageCovers[i];if(slot)_covBump(slot);collageCovers[i].img=null;collageCovers[i].imgEl=null;collageCovers[i].transform=null;if(_selSlot===i){_selSlot=-1;}_updateSlotBar();renderCollageSlots();resetCanvas();}
+function handleCDrop(i,e){const f=e.dataTransfer?.files?.[0];if(!f||!f.type.startsWith('image/')) return;const slot=collageCovers[i];if(!slot) return;const ver=slot._ver||0;const r=new FileReader();r.onload=ev=>{const cur=_covStill(collageCovers,slot,ver);if(!cur) return;_covBump(cur);const at=_covFind(collageCovers,cur);cur.img=ev.target.result;cur.transform={ox:0,oy:0,scale:1};loadImgEl(at>=0?at:i,ev.target.result,()=>{renderCollageSlots();previewCollage();});};r.readAsDataURL(f);}
+// Картинка достаётся тому же слоту (_uid) и только пока он не менялся (_ver): пока она грузилась,
+// слот могли сменить в пикере, очистить или переставить (swapSlots копирует _uid в новый объект).
+// cb зовём всегда — на нём держится счётчик загрузок openCollage.
+function loadImgEl(i,src,cb){const slot=collageCovers[i];const ver=slot?slot._ver||0:0;const img=new Image();if(!src.startsWith('data:'))img.crossOrigin='anonymous';const cur=()=>slot?_covStill(collageCovers,slot,ver):(collageCovers[i]&&collageCovers[i].img===src?collageCovers[i]:null);img.onload=()=>{const s=cur();if(s)s.imgEl=img;if(cb)cb();};img.onerror=()=>{const s=cur();if(s){s.imgEl=null;_imgFail('collage_preview',src,{slot:i,title:s.title});}if(cb)cb();};img.src=src;}
 function getLayout(){return document.querySelector('input[name="layout"]:checked')?.value||'2-3';}
 function _updateLayoutRadios(n){
   const row=document.getElementById('coll-layout-row');if(!row) return;
@@ -3113,6 +3185,16 @@ function _stRelinkSlots(){
       if(!g&&c.length>1){ if(open&&!s._dupWarned){ s._dupWarned=true; dupes.push(s.title); } return; }
     }
     if(!g) return; // игры больше нет в каталоге — остаётся прежний адрес: магазин найдёт по t/p или покажет поиск
+    // Данные обложки для следующего явного автоподбора — из уже сопоставленной записи магазина.
+    // Картинку в открытом слоте не трогаем, но латентный апгрейд (reorder/перенос из 4–5) возьмёт
+    // свежие icon/_coverSrc, а не устаревшие из момента открытия.
+    if(!s._replaced){
+      const meta=_coverMeta(g), old=s._cover||{};
+      if(old.icon!==meta.icon||old.featured!==meta.featured||old.coverSrc!==meta.coverSrc||
+         old.title!==meta.title||old.platform!==meta.platform||old.key!==meta.key){
+        s._cover=meta; s._hdDone=false;
+      }
+    }
     s._dupWarned=false;
     const oldUrl=s._gameUrl, oldP=s.priceRUB, oldD=s.discount||0;
     if(g.priceRUB){ s.priceRUB=g.priceRUB; s.discount=g.discount||0; } // цена в кадре — из того же каталога, что и ссылка
@@ -4269,7 +4351,7 @@ function openStory(){
   if(!all.length){showToast('Выбери хотя бы 1 игру');return;}
   if(all.length>5)showToast('Для сторис доступны первые 5 игр (в кадре одновременно до 3)');
   const sel=all.slice(0,5);
-  _stG=sel.map(g=>({id:g.id,_gameUrl:_stGameUrl(g),_mk:g.id!=null?_gameMatchKey(g):null,title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom}));
+  _stG=sel.map(g=>_covInitSlot({id:g.id,_gameUrl:_stGameUrl(g),_mk:g.id!=null?_gameMatchKey(g):null,title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom,_cover:_coverMeta(g)}));
   _stGameCount=1;_stEls=[];_stSel=-1;_stUndoStack=[];_stRedoStack=[];_stShortDescs={};_stCapText='';_stDescGame=0;
   _stShortDescsAI={};_stCapBot='';_jTplSwitches=0;
   jChainNew('story');
@@ -4297,12 +4379,35 @@ function openStory(){
 }
 function closeStory(){
   _jAggFlushAll();
+  // Закрыли окно — отменяем ещё летящие HD-ответы: слоты остаются в _stG, но новый человек
+  // мог открыть сторис заново, и поздняя картинка не должна вернуться в чужую сессию.
+  _stG.forEach(g=>_covBump(g));
   if(_jChainKind==='story'&&!_jExported)jEvent('rejected',Object.assign({kind:'story',reason:'closed',decisionMin:_jMinutes()},_jStoryState()));
   jFlush();
   document.getElementById('story-modal').classList.remove('open');}
-// Фоновый HD-апгрейд одного слота (один IGDB-запрос на игру, guard от повтора). Замыкаемся на объект g, а не на индекс — переживает reorder.
-// imgUrl меняем на HD только после загрузки: не доехал — в слоте остаётся лёгкая обложка, а не пустота.
-function _stUpgradeSlotHD(i){const g=_stG[i];if(!g||g._hdDone||g.custom)return;g._hdDone=true;const orig=g.imgUrl;_hdCoverUrl(g.title).then(hd=>{if(!hd||g.imgUrl!==orig)return;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{if(g.imgUrl!==orig)return;g.imgUrl=hd;g.imgEl=img;_stRedrawCurrent();};img.onerror=()=>_imgFail('story_preview',hd,{title:g.title,hd:true});img.src=hd;});}
+// Фоновый HD-апгрейд одного слота. Замыкаемся на объект g и его _uid, а не на индекс: reorder
+// переставляет сами объекты, поэтому ответ вернётся к той же игре. _ver слот поднимает при
+// ручной замене/сбросе/переоткрытии — поздний ответ не перетрёт более новую картинку.
+// imgUrl меняем на HD только после загрузки: не доехал — в слоте остаётся лёгкая обложка.
+async function _stUpgradeSlotHD(i){
+  const g=_stG[i];if(!g||g._hdDone||g.custom)return;
+  g._hdDone=true;
+  const ver=g._ver||0;
+  try{ await _covAwaitIcon(g); }catch(e){}
+  if(_stG.indexOf(g)<0) return;
+  const meta=g._cover||{};
+  let res=null;
+  try{
+    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+      title:meta.title||g.title,displayTitle:g.title,custom:!!g.custom,replaced:!!g._replaced,
+      currentUrl:g.imgUrl,iconImg:g.imgEl||null,matchKey:meta.matchKey,stage:'story_preview'});
+  }catch(e){ jError('story_hd',e.message,{title:g.title}); return; }
+  if(_stG.indexOf(g)<0||(g._ver||0)!==ver) return;
+  if(g._replaced) return;
+  if(res&&res.img&&res.url&&res.url!==g.imgUrl){
+    g.imgUrl=res.url; g.imgEl=res.img; _stBuildGameList(); _stRedrawCurrent();
+  }
+}
 
 // ── IMAGE PICKER (story cover swap + коллаж) ───────────────────────────
 let _pickerSlot=-1;
@@ -4339,29 +4444,41 @@ function _pickerTab(tab){
   if(tab==='store') _pickerRenderStore('');
   if(tab==='ps'){const ti=document.getElementById('cc-ps-token');if(ti)ti.value=localStorage.getItem('cc_admin_token')||'';}
 }
-function _pickerApply(url){
+function _pickerApply(url,anchor){
   if(_pickerSlot<0) return;
+  const target=anchor?anchor.target:_pickerTarget;
+  const list=target==='story'?_stG:collageCovers;
+  const slotObj=anchor?anchor.slotObj:list[_pickerSlot];
+  // Файл могли выбрать для слота, который за время чтения переставили/сменили. Пишем только
+  // в исходную игру (по _uid) и только если её не тронули новее (тем же _ver).
+  if(anchor&&slotObj&&slotObj._uid!=null&&!_covStill(list,slotObj,anchor.ver)) return;
+  const slotIndex=_covFind(list,slotObj);
   // Замена обложки руками — прямой сигнал, что автоподбор (снапшот + IGDB HD)
   // не сработал: видно, у каких игр и через какую вкладку человек её ищет.
-  jEvent('cover_replace',{target:_pickerTarget,slot:_pickerSlot,title:_pickerTitle||null,
+  jEvent('cover_replace',{target,slot:slotIndex>=0?slotIndex:_pickerSlot,title:(anchor&&anchor.title)||_pickerTitle||null,
     source:_pickerSource||'unknown',isData:String(url||'').startsWith('data:')});
-  if(_pickerTarget==='collage'){
-    if(!collageCovers[_pickerSlot]) return;
-    collageCovers[_pickerSlot]._replaced=true;
-    collageCovers[_pickerSlot].img=url;
-    collageCovers[_pickerSlot].transform={ox:0,oy:0,scale:1};
-    loadImgEl(_pickerSlot,url,()=>{renderCollageSlots();previewCollage();});
+  if(target==='collage'){
+    const i=_covFind(collageCovers,slotObj);
+    const slot=i>=0?collageCovers[i]:collageCovers[_pickerSlot];
+    if(!slot) return;
+    _covBump(slot);
+    slot._replaced=true;
+    slot.img=url;
+    slot.transform={ox:0,oy:0,scale:1};
+    loadImgEl(i>=0?i:collageCovers.indexOf(slot),url,()=>{renderCollageSlots();previewCollage();});
     _closePicker();
     return;
   }
   // Слот берём сейчас, а не в onload: пока картинка грузится, пикер могут открыть для другого слота
-  const g=_stG[_pickerSlot];
+  const g=slotObj;
   if(!g) return;
+  _covBump(g);
   g._replaced=true;
   g.imgUrl=url;
+  const ver=g._ver;
   const img=new Image();img.crossOrigin='anonymous';
-  img.onload=()=>{if(g.imgUrl!==url)return;g.imgEl=img;_stBuildGameList();_stRedrawCurrent();};
-  img.onerror=()=>{if(g.imgUrl!==url)return;g.imgEl=null;_stBuildGameList();_stRedrawCurrent();};
+  img.onload=()=>{if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;g.imgEl=img;_stBuildGameList();_stRedrawCurrent();};
+  img.onerror=()=>{if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;g.imgEl=null;_stBuildGameList();_stRedrawCurrent();};
   img.src=url;
   _closePicker();
 }
@@ -4379,8 +4496,14 @@ function _pickerRenderStore(q){
 function _pickerFilterStore(q){_pickerRenderStore(q);}
 function _pickerFromFile(inp){
   const f=inp.files[0];if(!f) return;
+  // Привязываем чтение файла к тому слоту, для которого пикер открыт сейчас: пока файл
+  // читается, слот могли переставить или заменить. После чтения пишем только в ту же игру.
+  const target=_pickerTarget, slot=_pickerSlot, title=_pickerTitle;
+  const list=target==='story'?_stG:collageCovers;
+  const slotObj=list[slot];
+  const anchor=slotObj?{target,slotObj,ver:slotObj._ver||0,title}:null;
   const r=new FileReader();
-  r.onload=ev=>{_pickerSource='file';_pickerApply(ev.target.result);};
+  r.onload=ev=>{_pickerSource='file';_pickerApply(ev.target.result,anchor);};
   r.readAsDataURL(f);
 }
 async function _pickerPsSearch(){
@@ -4425,7 +4548,7 @@ async function _pickerIgdbSearch(){
 function _stInitCanvas(){_stCanvas.width=720;_stCanvas.height=1280;}
 // Каждая загрузка обложки сторис пишет imgEl, только если слот всё ещё ждёт именно её (g.imgUrl===url):
 // пока грузилась исходная или HD, человек мог выбрать в пикере другую — поздняя её не перетирает.
-function _stLoadImgs(){_stG.forEach(g=>{if(!g.imgUrl) return;const url=g.imgUrl;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{if(g.imgUrl!==url)return;g.imgEl=img;_stRedrawCurrent();};img.onerror=()=>{if(g.imgUrl!==url)return;g.imgEl=null;_imgFail('story_preview',url,{title:g.title});_stRedrawCurrent();};img.src=url;});_stRedrawCurrent();}
+function _stLoadImgs(){_stG.forEach(g=>{if(!g.imgUrl){_covIconDone(g);return;}const url=g.imgUrl;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{_covIconDone(g);if(g.imgUrl!==url)return;g.imgEl=img;_stRedrawCurrent();};img.onerror=()=>{_covIconDone(g);if(g.imgUrl!==url)return;g.imgEl=null;_imgFail('story_preview',url,{title:g.title});_stRedrawCurrent();};img.src=url;});_stRedrawCurrent();}
 function _stRedrawCurrent(){if(_stMode==='templates')_stRenderTemplate();else _stRender();}
 function _stRender(){
   if(!_stCtx) return;const ctx=_stCtx;const cw=_stCanvas.width,ch=_stCanvas.height;

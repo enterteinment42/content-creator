@@ -53,6 +53,19 @@ const internals = evaluate(`({
   _hdCoverUrl: typeof _hdCoverUrl === 'function' ? _hdCoverUrl : undefined,
   _hdCoverSearch: typeof _hdCoverSearch === 'function' ? _hdCoverSearch : undefined,
   _hdPickCover: typeof _hdPickCover === 'function' ? _hdPickCover : undefined,
+  _collageUpgradeSlot: typeof _collageUpgradeSlot === 'function' ? _collageUpgradeSlot : undefined,
+  _stUpgradeSlotHD: typeof _stUpgradeSlotHD === 'function' ? _stUpgradeSlotHD : undefined,
+  _pickerApply: typeof _pickerApply === 'function' ? _pickerApply : undefined,
+  _pickerFromFile: typeof _pickerFromFile === 'function' ? _pickerFromFile : undefined,
+  _covInitSlot: typeof _covInitSlot === 'function' ? _covInitSlot : undefined,
+  _covAwaitIcon: typeof _covAwaitIcon === 'function' ? _covAwaitIcon : undefined,
+  _covIconDone: typeof _covIconDone === 'function' ? _covIconDone : undefined,
+  _covBump: typeof _covBump === 'function' ? _covBump : undefined,
+  _covFind: typeof _covFind === 'function' ? _covFind : undefined,
+  _covStill: typeof _covStill === 'function' ? _covStill : undefined,
+  _coverMeta: typeof _coverMeta === 'function' ? _coverMeta : undefined,
+  loadImgEl: typeof loadImgEl === 'function' ? loadImgEl : undefined,
+  handleCDrop: typeof handleCDrop === 'function' ? handleCDrop : undefined,
   _coverChoiceKey: typeof _coverChoiceKey === 'function' ? _coverChoiceKey : undefined,
   _coverChoiceGet: typeof _coverChoiceGet === 'function' ? _coverChoiceGet : undefined,
   _coverChoiceHas: typeof _coverChoiceHas === 'function' ? _coverChoiceHas : undefined,
@@ -135,6 +148,7 @@ function createImages({ load = () => 'load', width = 300, height = 400 } = {}) {
           return;
         }
         if (outcome === 'never') return;
+        if (outcome === 'manual') return;
         this.width = this.naturalWidth = size(width, this._src, this);
         this.height = this.naturalHeight = size(height, this._src, this);
         if (this.onload) this.onload();
@@ -1242,4 +1256,281 @@ test('Ч4: saved:false (аудит) не читает ручной выбор', 
   const res = await internals._hdPickCover({ ...BF6, icon: ICON }, { saved: false });
   assert.equal(res.reason, 'search');
   assert.notEqual(res.url, SAVED);
+});
+
+
+// ── Ч5: подключение общего выбора в коллаж и сторис ─────────
+// Слот несёт исходные данные обложки и устойчивый ключ, а не индекс/подпись в кадре.
+// Поздний ответ HD привязан к слоту (_uid) и версии (_ver): перестановка находит ту же
+// игру, а ручная замена/очистка/переоткрытие отменяет устаревший ответ.
+
+const STORY_KEY = internals._gameMatchKey(BF6);
+
+function storySlot(over = {}) {
+  return {
+    id: BF6.id,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+    _mk: STORY_KEY,
+    title: 'Battlefield 6',
+    plat: '',
+    priceRUB: 4990,
+    discount: 0,
+    description: '',
+    imgUrl: ICON,
+    imgEl: null,
+    transform: { ox: 0, oy: 0, scale: 1 },
+    bg: 'image',
+    bgColor: '#1a1a2e',
+    custom: false,
+    _cover: { icon: ICON, featured: '', coverSrc: '', title: 'Battlefield 6', matchKey: STORY_KEY, platform: 'PS5', key: '' },
+    ...over,
+  };
+}
+
+function collageSlot(over = {}) {
+  const slot = storySlot(over);
+  slot.img = slot.imgUrl;
+  delete slot.imgUrl;
+  delete slot.bg;
+  delete slot.bgColor;
+  delete slot.description;
+  delete slot._mk;
+  delete slot._gameUrl;
+  return slot;
+}
+
+function setStorySlots(list) {
+  evaluate(`_stG = ${JSON.stringify(list)}; _stG.forEach(g => { _covInitSlot(g); _covIconDone(g); });`);
+}
+
+function setCollageSlots(list) {
+  evaluate(`collageCovers = ${JSON.stringify(list)}; collageCovers.forEach(c => { _covInitSlot(c); _covIconDone(c); });`);
+}
+
+function stubUi() {
+  evaluate(`globalThis.__uiOriginals = { renderCollageSlots, previewCollage, _stRedrawCurrent, _stBuildGameList, _closePicker };
+    renderCollageSlots = () => { globalThis.__renderCount = (globalThis.__renderCount || 0) + 1; };
+    previewCollage = () => {};
+    _stRedrawCurrent = () => {};
+    _stBuildGameList = () => {};
+    _closePicker = () => {};`);
+}
+
+function restoreUi() {
+  evaluate(`Object.assign(globalThis, globalThis.__uiOriginals); delete globalThis.__uiOriginals;`);
+}
+
+async function waitFor(predicate, timeout = 300) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeout) throw new Error('waitFor timeout');
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+test('Ч5: сторис начинает с сохранённого выбора, без поиска IGDB', async () => {
+  const SAVED = 'https://api.poigraem.shop/image/covers/saved-bf6.jpg';
+  const b = installBrowser({
+    storageData: { [choiceStoreKey(BF6)]: JSON.stringify({ url: SAVED, ts: 1 }) },
+    imageOptions: { load: (src) => (src === SAVED ? 'load' : 'error') },
+  });
+  stubUi();
+  try {
+    setStorySlots([storySlot()]);
+    await internals._stUpgradeSlotHD(0);
+    assert.equal(evaluate('_stG[0].imgUrl'), SAVED);
+    assert.ok(evaluate('!!_stG[0].imgEl'));
+    assert.equal(b.network.calls.length, 0);
+    assert.equal(b.images.requests.length, 1);
+    assert.equal(b.images.requests[0].src, SAVED);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('Ч5: сторис берёт HD исходника магазина по данным слота', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  stubUi();
+  try {
+    setStorySlots([storySlot({ _cover: { ...storySlot()._cover, coverSrc: IGDB_SRC } })]);
+    await internals._stUpgradeSlotHD(0);
+    assert.equal(evaluate('_stG[0].imgUrl'), proxied(fullRaw));
+    assert.ok(evaluate('!!_stG[0].imgEl'));
+    assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('Ч5: перестановка сторис не отдаёт поздний HD чужому слоту, ключ не меняется', async () => {
+  const SECOND_ICON = 'https://api.poigraem.shop/image/covers/far-cry.jpg';
+  const b = installBrowser({ imageOptions: { load: () => 'load' } });
+  stubUi();
+  evaluate(`globalThis.__pickOriginal = _hdPickCover; globalThis.__pickCalls = [];
+    _hdPickCover = function(g, o) { globalThis.__pickCalls.push(o && o.title); return new Promise(res => { globalThis.__pickResolve = res; }); };`);
+  try {
+    const first = storySlot();
+    const second = storySlot({ id: 2, title: 'Far Cry 5', imgUrl: SECOND_ICON,
+      _cover: { icon: SECOND_ICON, featured: '', coverSrc: '', title: 'Far Cry 5', matchKey: 'far cry 5|PS5', platform: 'PS5', key: '' } });
+    setStorySlots([first, second]);
+    const pending = internals._stUpgradeSlotHD(0);
+    await waitFor(() => evaluate('globalThis.__pickCalls.length') > 0);
+    assert.equal(evaluate("globalThis.__pickCalls[0]"), 'Battlefield 6');
+
+    evaluate('[_stG[0], _stG[1]] = [_stG[1], _stG[0]]');
+    assert.equal(evaluate('_stG[1]._cover.matchKey'), STORY_KEY);
+    assert.equal(evaluate('_stG[0]._cover.matchKey'), 'far cry 5|PS5');
+
+    evaluate("globalThis.__pickResolve({ url: 'https://cdn.test/hd-bf6.jpg', img: {}, source: 'search', reason: 'search' })");
+    await pending;
+
+    assert.equal(evaluate('_stG[1].imgUrl'), 'https://cdn.test/hd-bf6.jpg');
+    assert.equal(evaluate('_stG[0].imgUrl'), SECOND_ICON);
+    assert.equal(b.network.calls.length, 0);
+  } finally {
+    evaluate('_hdPickCover = globalThis.__pickOriginal; delete globalThis.__pickOriginal; delete globalThis.__pickResolve;');
+    restoreUi();
+  }
+});
+
+test('Ч5: ручная замена во время HD побеждает поздний ответ', async () => {
+  const MANUAL = 'https://api.poigraem.shop/image/covers/manual.jpg';
+  installBrowser({ imageOptions: { load: () => 'load' } });
+  stubUi();
+  evaluate(`globalThis.__pickOriginal = _hdPickCover;
+    _hdPickCover = function() { return new Promise(res => { globalThis.__pickResolve = res; }); };`);
+  try {
+    setStorySlots([storySlot()]);
+    const pending = internals._stUpgradeSlotHD(0);
+    await waitFor(() => typeof evaluate('globalThis.__pickResolve') === 'function');
+
+    evaluate(`_pickerTarget = 'story'; _pickerSlot = 0; _pickerTitle = 'Battlefield 6'; _pickerSource = 'store';
+      _pickerApply(${JSON.stringify(MANUAL)});`);
+    assert.equal(evaluate('_stG[0].imgUrl'), MANUAL);
+    assert.equal(evaluate('_stG[0]._replaced'), true);
+
+    const before = evaluate('_stG[0]._ver');
+    evaluate("globalThis.__pickResolve({ url: 'https://cdn.test/hd-old.jpg', img: {}, source: 'search', reason: 'search' })");
+    await pending;
+
+    assert.equal(evaluate('_stG[0].imgUrl'), MANUAL);
+    assert.equal(evaluate('_stG[0]._ver'), before);
+  } finally {
+    evaluate('_hdPickCover = globalThis.__pickOriginal; delete globalThis.__pickOriginal; delete globalThis.__pickResolve;');
+    restoreUi();
+  }
+});
+
+test('Ч5: закрытие/переоткрытие окна отменяет поздний ответ', async () => {
+  installBrowser({ imageOptions: { load: () => 'load' } });
+  stubUi();
+  evaluate(`globalThis.__pickOriginal = _hdPickCover;
+    _hdPickCover = function() { return new Promise(res => { globalThis.__pickResolve = res; }); };`);
+  try {
+    setStorySlots([storySlot()]);
+    const pending = internals._stUpgradeSlotHD(0);
+    await waitFor(() => typeof evaluate('globalThis.__pickResolve') === 'function');
+    evaluate('_stG = []');
+    evaluate("globalThis.__pickResolve({ url: 'https://cdn.test/hd-old.jpg', img: {}, source: 'search', reason: 'search' })");
+    await pending;
+    assert.equal(evaluate('_stG.length'), 0);
+  } finally {
+    evaluate('_hdPickCover = globalThis.__pickOriginal; delete globalThis.__pickOriginal; delete globalThis.__pickResolve;');
+    restoreUi();
+  }
+});
+
+test('Ч5: коллаж начинает с сохранённого выбора', async () => {
+  const SAVED = 'https://api.poigraem.shop/image/covers/collage-saved.jpg';
+  const b = installBrowser({
+    storageData: { [choiceStoreKey(BF6)]: JSON.stringify({ url: SAVED, ts: 1 }) },
+    imageOptions: { load: (src) => (src === SAVED ? 'load' : 'error') },
+  });
+  stubUi();
+  try {
+    setCollageSlots([collageSlot()]);
+    await evaluate('_collageUpgradeSlot(collageCovers[0])');
+    assert.equal(evaluate('collageCovers[0].img'), SAVED);
+    assert.ok(evaluate('!!collageCovers[0].imgEl'));
+    assert.equal(b.network.calls.length, 0);
+    assert.equal(b.images.requests.length, 1);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('Ч5: очистка/замена слота коллажа отменяет поздний ответ', async () => {
+  installBrowser({ imageOptions: { load: () => 'load' } });
+  stubUi();
+  evaluate(`globalThis.__pickOriginal = _hdPickCover;
+    _hdPickCover = function() { return new Promise(res => { globalThis.__pickResolve = res; }); };`);
+  try {
+    setCollageSlots([collageSlot()]);
+    const pending = evaluate('_collageUpgradeSlot(collageCovers[0])');
+    await waitFor(() => typeof evaluate('globalThis.__pickResolve') === 'function');
+    evaluate('_covBump(collageCovers[0]); collageCovers[0].img = null; collageCovers[0].imgEl = null;');
+    evaluate("globalThis.__pickResolve({ url: 'https://cdn.test/hd-old.jpg', img: {}, source: 'search', reason: 'search' })");
+    await pending;
+    assert.equal(evaluate('collageCovers[0].img'), null);
+    assert.equal(evaluate('collageCovers[0].imgEl'), null);
+  } finally {
+    evaluate('_hdPickCover = globalThis.__pickOriginal; delete globalThis.__pickOriginal; delete globalThis.__pickResolve;');
+    restoreUi();
+  }
+});
+
+test('Ч5: поздний onload обычной картинки не трогает слот с той же ссылкой после замены', async () => {
+  const b = installBrowser({ imageOptions: { load: () => 'manual' } });
+  stubUi();
+  try {
+    setCollageSlots([collageSlot()]);
+    evaluate(`globalThis.__imgCb = 0; loadImgEl(0, ${JSON.stringify(ICON)}, () => { globalThis.__imgCb++; });`);
+    assert.equal(b.images.requests.length, 1);
+    const request = b.images.requests[0];
+
+    evaluate('_covBump(collageCovers[0]); collageCovers[0].imgEl = null;');
+    request.width = request.naturalWidth = 300;
+    request.height = request.naturalHeight = 400;
+    if (request.onload) request.onload();
+
+    assert.equal(evaluate('collageCovers[0].imgEl'), null);
+    assert.equal(evaluate('globalThis.__imgCb'), 1);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('Ч5: файл пикера применяется к исходной игре после перестановки, но не после замены', async () => {
+  installBrowser({ imageOptions: { load: () => 'load' } });
+  stubUi();
+  try {
+    setStorySlots([storySlot(), storySlot({ id: 2, title: 'Far Cry 5', imgUrl: 'https://api.poigraem.shop/image/covers/fc.jpg',
+      _cover: { icon: 'https://api.poigraem.shop/image/covers/fc.jpg', featured: '', coverSrc: '', title: 'Far Cry 5', matchKey: 'far cry 5|PS5', platform: 'PS5', key: '' } })]);
+
+    const MANUAL = 'https://api.poigraem.shop/image/covers/file-a.jpg';
+    evaluate(`globalThis.__anchor = { target: 'story', slotObj: _stG[0], ver: _stG[0]._ver || 0, title: _stG[0].title };
+      [_stG[0], _stG[1]] = [_stG[1], _stG[0]];
+      _pickerTarget = 'story'; _pickerSlot = 0;
+      _pickerApply(${JSON.stringify(MANUAL)}, globalThis.__anchor);`);
+    assert.equal(evaluate('_stG[1].imgUrl'), MANUAL);
+    assert.equal(evaluate('_stG[0]._replaced'), undefined);
+
+    const ANOTHER = 'https://api.poigraem.shop/image/covers/file-b.jpg';
+    evaluate(`_pickerApply(${JSON.stringify(ANOTHER)}, globalThis.__anchor);`);
+    assert.equal(evaluate('_stG[1].imgUrl'), MANUAL);
+
+    const KEPT = 'https://api.poigraem.shop/image/covers/file-c.jpg';
+    evaluate(`globalThis.__anchor2 = { target: 'story', slotObj: _stG[1], ver: _stG[1]._ver || 0, title: _stG[1].title };
+      _covBump(_stG[1]);
+      _pickerApply(${JSON.stringify(KEPT)}, globalThis.__anchor2);`);
+    assert.equal(evaluate('_stG[1].imgUrl'), MANUAL);
+  } finally {
+    restoreUi();
+  }
 });
