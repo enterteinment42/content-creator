@@ -4,8 +4,9 @@
 //
 // Запуск: node tools/catalog-audit.js   (зависимости — те же, что у стенда: cd tools && npm install)
 // Как и стенд, данные качает Chrome, а не node (node до api.poigraem.shop не достаёт), журнал и Claude — заглушки.
-// Обложки сверяются той же логикой, что HD-апгрейд сторис и коллажа (_hdCoverUrl): /igdb/cover по очищенному
-// названию, ответ принимается тем же _hdAccept. Вкладку PS Store пикера аудит не трогает — там нужен админ-токен.
+// Обложки сверяются тем же общим автоподбором, что сторис, коллаж и пакет (_hdPickCover): сохранённый ручной
+// выбор владельца не читаем (saved:false), поэтому аудит одинаков на любой машине. Порядок как в приложении:
+// исходник магазина _coverSrc после отпечатка → IGDB-поиск без _coverSrc → icon. IGDB-повторы — прежние.
 const http = require('http'), fs = require('fs'), path = require('path'), os = require('os');
 const puppeteer = require('puppeteer-core');
 const SRC = process.env.STAND_SRC || path.join(__dirname, '..', 'content-creator.html');
@@ -90,23 +91,28 @@ const srv = http.createServer((q, s) => { s.writeHead(200, { 'Content-Type': 'te
     };
     const one = async g => {
       const dt = _displayTitle(g.title), src = g.icon || g.featuredImg || '';
-      const q1 = _cleanConsoleTitle(dt), q2 = _cleanEditionTitle(dt), tries = [];
-      let hd = null;
-      for (const q of [q1, (q2 && q2 !== q1) ? q2 : null]) {
-        if (!q) continue; const j = await igdb(q); tries.push({ q, conf: j && j.confidence, matched: j && j.matched, error: j && j.error, cover: !!(j && j.cover) });
-        if (_hdAccept(q, j)) { hd ={ q, conf: j.confidence, matched: j.matched, cover: j.cover }; break; }
-      }
-      const w = await imgW(_safeImgUrl(_igdbOriginal(src)));
-      // Чужая: HD принят, но найденная игра по словам не совпадает с нашей (лишние слова — другая игра/DLC/сборник)
+      // Единый выбор приложения (Ч3–Ч4): custom/_replaced → _coverSrc после отпечатка → IGDB-поиск
+      // (издание и Double Pack включены) → icon. saved:false — в браузере владельца мог остаться
+      // ручной выбор, аудит каталога от него не зависит. Повторы IGDB — тот же retry-обработчик.
+      const pick = await _hdPickCover(g, { saved: false, search: igdb });
+      const tries = (pick.tries || []).map(t => ({ q: t.q, confidence: t.confidence, matched: t.matched, error: t.error, cover: !!t.cover }));
+      // Принятый поиск — последняя попытка: _hdCoverSearch возвращает результат сразу после приёма.
+      const hdRow = pick.source === 'search' && tries.length ? tries[tries.length - 1] : null;
+      const hd = hdRow ? { q: hdRow.q, conf: hdRow.confidence, matched: hdRow.matched, cover: hdRow.cover } : null;
+      // Ширина итоговой обложки: HD уже загружен общим выбором, icon — грузим здесь же.
+      const w = pick.img ? (pick.img.naturalWidth || pick.img.width || 0) : await imgW(pick.url);
+      // Чужая: принятый поиск нашёл игру, слова которой не совпадают с нашей (другая игра/DLC/сборник).
+      // Сверка только для фактически принятого результата поиска. Распознанный Double Pack — тот же
+      // товар, а не DLC из-за слова Pack.
       let alien = null;
-      // «Poppy Playtime: Chapter 1» → «Poppy Playtime» — первая глава и есть игра (_hdFirstChapter), не чужая
-      if (hd && hd.matched && !_hdFirstChapter(hd.q, hd.matched)) {
+      if (hd && hd.matched && !_hdFirstChapter(hd.q, hd.matched) && !_hdDoublePackMatches(g.title, hd.matched)) {
         const our = wn(hd.q), their = wn(hd.matched);
         const extra = their.filter(x => !our.includes(x)), miss = our.filter(x => !their.includes(x) && !EDW.has(x));
         fold(miss, extra);
         if (miss.length || extra.length >= 2) alien = { extra, miss };
       }
-      return { id: g.id, title: g.title, dt, src, w, hd, tries, alien };
+      return { id: g.id, title: g.title, dt, src, coverSrc: g._coverSrc || '', w,
+        hd, tries, alien, source: pick.source, reason: pick.reason, sourceKind: pick.kind || null, custom: !!g._custom };
     };
     const queue = [...games], res = [];
     await Promise.all(Array.from({ length: 2 }, async () => { while (queue.length) { const g = queue.shift(); res.push(await one(g)); } }));
@@ -136,20 +142,47 @@ const srv = http.createServer((q, s) => { s.writeHead(200, { 'Content-Type': 'te
   };
   cv.filter(c => c.alien).forEach(c => c.kind = kindOf(c));
   const alien = cv.filter(c => c.alien && c.kind.startsWith('чужая')), alienOk = cv.filter(c => c.alien && !c.kind.startsWith('чужая'));
-  const blurry = cv.filter(c => !c.hd && c.w > 0 && c.w < BLUR_W);
+  // Откуда взялась обложка: HD исходника магазина, HD поиска IGDB, оставленный icon (причина) или свой товар.
+  const hdSource = cv.filter(c => c.source === 'source');
+  const hdSearch = cv.filter(c => c.source === 'search');
+  const iconLeft = cv.filter(c => c.source === 'icon');
+  const custom = cv.filter(c => c.source === 'custom' || c.source === 'replaced');
   const broken = cv.filter(c => c.w <= 0);
+  // Мыло — лёгкая обложка, которую так и не заменил ни исходник, ни поиск (HD не доехал).
+  const blurry = cv.filter(c => c.source !== 'source' && c.source !== 'search' && c.w > 0 && c.w < BLUR_W);
   const ierr = cv.reduce((n, c) => n + c.tries.filter(t => t.error).length, 0);
+  const reasonRu = r => ({
+    'source-unknown': 'источник _coverSrc неизвестного хоста',
+    'source-url': 'адрес исходника не разобрать',
+    'no-icon': 'нет icon для сравнения',
+    'icon-load': 'icon не загрузился',
+    'compare-load': 'уменьшенный исходник не загрузился',
+    'aspect': 'пропорции не совпали',
+    'decode': 'отпечаток не декодировался',
+    'flat': 'картинка однотонная, отпечаток неинформативен',
+    'mismatch': 'отпечаток не совпал — обложку меняли в админке руками',
+    'hd-load': 'HD не загрузился',
+    'error': 'ошибка загрузки исходника',
+    'search-miss': 'IGDB не нашёл подходящую обложку',
+    'no-title': 'нет названия для поиска',
+    'custom': 'свой товар — автоподбор не нужен',
+    'replaced': 'ручная замена слота',
+  }[r] || r || '—');
+  const triesRu = c => c.tries.length
+    ? c.tries.map(t => `«${t.q}» → ` + (t.error ? 'ошибка: ' + t.error : t.cover ? `${t.matched} (${t.confidence}, не принят)` : 'не найдено')).join('; ')
+    : reasonRu(c.reason);
   const candidate = c => {
     // кандидат — то, что выдал бы вкладке IGDB пикера второй запрос; если и он мимо — только руками
     const alt = c.tries.find(t => t.matched && (!c.hd || t.q !== c.hd.q));
-    return alt ? `IGDB по «${alt.q}» → ${alt.matched} (${alt.conf})` : 'подобрать руками: вкладка PS Store пикера (нужен токен) или файл';
+    return alt ? `IGDB по «${alt.q}» → ${alt.matched} (${alt.confidence})` : 'подобрать руками: вкладка PS Store пикера (нужен токен) или файл';
   };
   const md = `# Аудит каталога — ${date}
 
 Снапшот \`api.poigraem.shop/db/snapshot\`: **${res.n} игр**. Скрипт: \`node tools/catalog-audit.js\` (перезапускаемый, ничего не меняет).
-Обложки сверены той же логикой, что HD-апгрейд сторис и коллажа (\`_hdCoverUrl\`). Порог «мыльной» обложки — ширина
-лёгкой обложки меньше ${BLUR_W}px **и** HD из IGDB не нашёлся (иначе сторис и коллаж её заменят). Правки БД магазина — не здесь:
-это список для Дениса (или запросом в Claude1).
+Обложки сверены общим автоподбором приложения (\`_hdPickCover\`): исходник магазина \`_coverSrc\` после отпечатка,
+IGDB-поиск только там, где исходника нет, иначе icon. Порог «мыльной» обложки — ширина итоговой обложки меньше
+${BLUR_W}px **и** HD не взят (иначе сторис и коллаж её заменят). Ручной выбор владельца из браузера не читается
+(\`saved:false\`). Правки БД магазина — не здесь: это список для Дениса (или запросом в Claude1).
 
 ## Сводка
 
@@ -159,10 +192,14 @@ const srv = http.createServer((q, s) => { s.writeHead(200, { 'Content-Type': 'te
 | Капслок (часто официальное написание — решить) | ${res.caps.length} |
 | Группы дублей | ${res.dups.length} |
 | Без описания (короче 40 символов) | ${res.noDesc.length} |
+| HD из исходника магазина (\`_coverSrc\`) | ${hdSource.length} |
+| HD из поиска IGDB | ${hdSearch.length} |
+| Оставлен icon (расхождение/сомнение/ошибка) | ${iconLeft.length} |
+| Свой товар (без автоподбора) | ${custom.length} |
 | Чужая HD-обложка (IGDB нашёл другую игру или DLC) | ${alien.length} |
 | Расхождение с IGDB, похожее на ту же игру | ${alienOk.length} |
 | Мыльная обложка без HD | ${blurry.length} |
-| Обложка не грузится | ${broken.length} |
+| Итоговая обложка не грузится | ${broken.length} |
 | Запросы к IGDB, не прошедшие и после повторов | ${ierr} |
 
 ## Битые названия
@@ -185,6 +222,13 @@ ${tbl(['Группа', 'id', 'Название в БД', 'Цена, ₽'], res.d
 
 ${tbl(['id', 'Название', 'Длина описания'], res.noDesc.map(d => [d.id, d.title, d.len]))}
 
+## Оставленные icon
+
+HD не взят: обложку меняли в админке руками (исходник магазина разошёлся с icon), сомнение отпечатка,
+неизвестный/битый источник или ошибка загрузки. В сторис и коллаж уедет эта же лёгкая обложка.
+
+${tbl(['id', 'Название', 'Ширина, px', 'Почему нет HD', 'Предлагаемое'], iconLeft.map(c => [c.id, c.dt, c.w, triesRu(c), candidate(c)]))}
+
 ## Чужие обложки
 
 HD-апгрейд принял обложку, но IGDB нашёл другую игру, дополнение или скин — в сторис и коллаж уедет чужая картинка.
@@ -197,13 +241,13 @@ ${tbl(['id', 'Название', 'IGDB нашёл', 'Разбор'], alienOk.map
 
 ## Мыльные обложки
 
-${tbl(['id', 'Название', 'Ширина, px', 'Почему нет HD', 'Предлагаемое'], blurry.map(c => [c.id, c.dt, c.w, c.tries.map(t => `«${t.q}» → ` + (t.error ? 'ошибка: ' + t.error : t.cover ? `${t.matched} (${t.conf}, не принят)` : 'не найдено')).join('; ') || 'не искали', candidate(c)]))}
+${tbl(['id', 'Название', 'Ширина, px', 'Почему нет HD', 'Предлагаемое'], blurry.map(c => [c.id, c.dt, c.w, triesRu(c), candidate(c)]))}
 
 ## Обложка не грузится
 
 ${tbl(['id', 'Название', 'Адрес'], broken.map(c => [c.id, c.dt, c.src ? c.src.slice(0, 90) : '(пусто)']))}
 `;
   fs.writeFileSync(OUT, md);
-  console.log(`Отчёт: ${OUT}\nназвания ${res.titles.length}, дубли ${res.dups.length}, без описания ${res.noDesc.length}, чужие ${alien.length}, мыльные ${blurry.length}, не грузятся ${broken.length}`);
+  console.log(`Отчёт: ${OUT}\nназвания ${res.titles.length}, дубли ${res.dups.length}, без описания ${res.noDesc.length}, HD исходника ${hdSource.length}, HD поиска ${hdSearch.length}, icon ${iconLeft.length}, чужие ${alien.length}, мыльные ${blurry.length}, не грузятся ${broken.length}`);
   fs.writeFileSync(path.join(os.tmpdir(), 'cc-catalog-audit.json'), JSON.stringify(res, null, 1));
 })().catch(e => { console.error('AUDIT CRASH', e); srv.close(); process.exit(2); });

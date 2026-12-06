@@ -1716,3 +1716,134 @@ test('Ч6: сброс убирает запись только этой игры
     restoreUi();
   }
 });
+
+
+// ── Ч8: аудит каталога на общем выборе ─────────────────────
+// tools/catalog-audit.js не держит второй алгоритм: он вызывает _hdPickCover с saved:false
+// (ручной выбор браузера владельца не читается) и своим retry-обработчиком IGDB.
+// Здесь проверяем ту же композицию без сети на подставных IGDB/PS Store и битом выборе.
+
+test('Ч8: аудит берёт HD исходника IGDB и не читает сохранённый выбор браузера', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const SAVED = 'https://api.poigraem.shop/image/covers/bf6-saved.jpg';
+  const b = sourceBrowser({
+    patterns: {
+      [ICON]: makePixels(),
+      [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+      [proxied(fullRaw)]: makePixels(),
+    },
+    storageData: { [choiceStoreKey(BF6)]: JSON.stringify({ url: SAVED, ts: 1 }) },
+  });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { id: 1, title: 'Battlefield 6', _platform: 'PS5', icon: ICON, _coverSrc: IGDB_SRC },
+    { saved: false, search: async () => { searchCalls++; return null; } });
+
+  assert.equal(res.source, 'source');
+  assert.equal(res.kind, 'igdb');
+  assert.equal(res.url, proxied(fullRaw));
+  assert.equal(searchCalls, 0, 'исходник есть — IGDB не дёргается');
+  assert.ok(!b.images.requests.some((r) => r.src === SAVED), 'сохранённую обложку владельца не грузили');
+});
+
+test('Ч8: аудит берёт HD исходника PS Store без поиска', async () => {
+  const cmpRaw = internals._hdSourceAt(PS_SRC, 300);
+  const fullRaw = internals._hdSourceAt(PS_SRC, 1080);
+  sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { id: 1, title: 'Battlefield 6', _platform: 'PS5', icon: ICON, _coverSrc: PS_SRC },
+    { saved: false, search: async () => { searchCalls++; return null; } });
+
+  assert.equal(res.source, 'source');
+  assert.equal(res.kind, 'ps');
+  assert.equal(res.url, proxied(fullRaw));
+  assert.equal(searchCalls, 0);
+});
+
+test('Ч8: устаревший _coverSrc (обложку меняли в админке) — icon без поиска', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ plate: [201, 162, 39] }),
+  } });
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { id: 1, title: 'Game', icon: ICON, _coverSrc: IGDB_SRC },
+    { saved: false, search: async () => { searchCalls++; return null; } });
+
+  assert.equal(res.source, 'icon');
+  assert.equal(res.reason, 'mismatch');
+  assert.equal(res.url, ICON);
+  assert.equal(searchCalls, 0, 'расхождение отпечатка — не повод искать IGDB');
+});
+
+test('Ч8: без _coverSrc IGDB-поиск соблюдает издание и Double Pack', async () => {
+  sourceBrowser();
+  // BF6 GOTY: высокое совпадение с базовой игрой (без издания) на обеих попытках — не принято.
+  const bf6Calls = [];
+  const bf6 = await internals._hdPickCover(
+    { id: 1, title: 'Battlefield 6 Game of the Year Edition', icon: ICON },
+    { saved: false, search: async (q) => { bf6Calls.push(q); return { cover, confidence: 'high', matched: 'Battlefield 6' }; } });
+  assert.equal(bf6.source, 'icon');
+  assert.equal(bf6.reason, 'search-miss');
+  assert.deepEqual(bf6Calls, ['Battlefield 6 Game of the Year Edition', 'Battlefield 6']);
+  assert.equal(bf6.tries.length, 2);
+
+  // Far Cry: распознанный Double Pack принимается, хотя matched — low и со словом Pack.
+  const fcCalls = [];
+  const fc = await internals._hdPickCover(
+    { id: 2, title: 'Far Cry 5 + Far Cry New Dawn Ultimate Edition', icon: ICON },
+    { saved: false, search: async (q) => { fcCalls.push(q); return { cover, confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack' }; } });
+  assert.equal(fc.source, 'search');
+  assert.equal(fc.url, HD_FROM_COVER);
+  assert.deepEqual(fcCalls, ['Far Cry 5 Far Cry New Dawn Ultimate Edition']);
+  // Аудит не помечает такой результат как DLC из-за слова Pack (guard в catalog-audit.js).
+  assert.equal(internals._hdDoublePackMatches('Far Cry 5 + Far Cry New Dawn Ultimate Edition',
+    'Far Cry 5 + Far Cry: New Dawn Double Pack'), true);
+});
+
+test('Ч8: свой товар аудитом не ищется', async () => {
+  sourceBrowser();
+  let searchCalls = 0;
+  const res = await internals._hdPickCover(
+    { id: null, title: 'Свой товар', icon: 'data:image/jpeg;base64,AAAA', _custom: true },
+    { saved: false, search: async () => { searchCalls++; return null; } });
+  assert.equal(res.source, 'custom');
+  assert.equal(searchCalls, 0);
+});
+
+test('Ч8: пакет после смены порядка игр берёт сохранённый выбор по ключу, а не по позиции', async () => {
+  const BF_SAVED = 'https://api.poigraem.shop/image/covers/bf6-saved.jpg';
+  const FC_SAVED = 'https://api.poigraem.shop/image/covers/fc-saved.jpg';
+  const fc = { id: 2, title: 'Far Cry 5', _platform: 'PS5' };
+  installBrowser({
+    storageData: {
+      [choiceStoreKey(BF6)]: JSON.stringify({ url: BF_SAVED, ts: 1 }),
+      [choiceStoreKey(fc)]: JSON.stringify({ url: FC_SAVED, ts: 1 }),
+    },
+    imageOptions: { load: () => 'load' },
+  });
+  stubBatchUi();
+  const bf6 = { id: 1, title: 'Battlefield 6', _platform: 'PS5', _sel: true, priceRUB: 4990, icon: ICON, _coverSrc: '', _custom: false };
+  const fcGame = { id: 2, title: 'Far Cry 5', _platform: 'PS5', _sel: true, priceRUB: 3990, icon: 'https://api.poigraem.shop/image/covers/fc.jpg', _coverSrc: '', _custom: false };
+  // Порядок в каталоге намеренно обратный: пакет обязан взять выбор по ключу игры, а не по индексу.
+  evaluate(`globalThis.__oldGames = games; games = ${JSON.stringify([fcGame, bf6])};`);
+  try {
+    await internals.downloadStoryBatch();
+    const seen = evaluate('globalThis.__batchSeen');
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0][0].title, 'Far Cry 5');
+    assert.equal(seen[0][0].imgUrl, FC_SAVED);
+    assert.equal(seen[1][0].title, 'Battlefield 6');
+    assert.equal(seen[1][0].imgUrl, BF_SAVED);
+  } finally {
+    evaluate('games = globalThis.__oldGames; delete globalThis.__oldGames;');
+    restoreBatchUi();
+  }
+});
