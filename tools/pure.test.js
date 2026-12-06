@@ -36,7 +36,23 @@ const internals = evaluate(`({
   _gameMatchKey: typeof _gameMatchKey === 'function' ? _gameMatchKey : undefined,
   _ccGameKey: typeof _ccGameKey === 'function' ? _ccGameKey : undefined,
   _hdEdition: typeof _hdEdition === 'function' ? _hdEdition : undefined,
-  _hdDoublePackMatches: typeof _hdDoublePackMatches === 'function' ? _hdDoublePackMatches : undefined
+  _hdDoublePackMatches: typeof _hdDoublePackMatches === 'function' ? _hdDoublePackMatches : undefined,
+  _hdSourceInfo: typeof _hdSourceInfo === 'function' ? _hdSourceInfo : undefined,
+  _hdSourceAt: typeof _hdSourceAt === 'function' ? _hdSourceAt : undefined,
+  _hdIgdbAtSize: typeof _hdIgdbAtSize === 'function' ? _hdIgdbAtSize : undefined,
+  _hdPsAtWidth: typeof _hdPsAtWidth === 'function' ? _hdPsAtWidth : undefined,
+  _hdLoadImage: typeof _hdLoadImage === 'function' ? _hdLoadImage : undefined,
+  _hdPixels: typeof _hdPixels === 'function' ? _hdPixels : undefined,
+  _hdFingerprint: typeof _hdFingerprint === 'function' ? _hdFingerprint : undefined,
+  _hdFingerprintImg: typeof _hdFingerprintImg === 'function' ? _hdFingerprintImg : undefined,
+  _hdAspectOk: typeof _hdAspectOk === 'function' ? _hdAspectOk : undefined,
+  _hdFpInformative: typeof _hdFpInformative === 'function' ? _hdFpInformative : undefined,
+  _hdCompareFp: typeof _hdCompareFp === 'function' ? _hdCompareFp : undefined,
+  _hdFpSame: typeof _hdFpSame === 'function' ? _hdFpSame : undefined,
+  _hdSourceCover: typeof _hdSourceCover === 'function' ? _hdSourceCover : undefined,
+  _HD_FP: typeof _HD_FP === 'object' ? _HD_FP : undefined,
+  _safeImgUrl: typeof _safeImgUrl === 'function' ? _safeImgUrl : undefined,
+  API: typeof API === 'string' ? API : undefined
 })`);
 
 const vmTypedArrays = evaluate('({ Uint8ClampedArray, Uint8Array, Float32Array })');
@@ -88,6 +104,7 @@ function createStorage(initial = {}, { failWrites = false, quota = null } = {}) 
 
 function createImages({ load = () => 'load', width = 300, height = 400 } = {}) {
   const requests = [];
+  const size = (value, src, img) => (typeof value === 'function' ? value(src, img) : value);
   class MockImage {
     constructor() {
       this.crossOrigin = '';
@@ -107,8 +124,9 @@ function createImages({ load = () => 'load', width = 300, height = 400 } = {}) {
           if (this.onerror) this.onerror(new Error(`image error: ${this._src}`));
           return;
         }
-        this.width = this.naturalWidth = width;
-        this.height = this.naturalHeight = height;
+        if (outcome === 'never') return;
+        this.width = this.naturalWidth = size(width, this._src, this);
+        this.height = this.naturalHeight = size(height, this._src, this);
         if (this.onload) this.onload();
       });
     }
@@ -206,6 +224,8 @@ function installBrowser(options = {}) {
     location,
     URL,
     URLSearchParams,
+    setTimeout,
+    clearTimeout,
   });
   return { storage, images, canvases, document, network, location };
 }
@@ -597,4 +617,262 @@ test('каркас: Image, fetch, canvas и localStorage подменяются 
   assert.equal(canvas.height, 2);
   assert.equal(canvas.length, 16);
   assert.equal(canvas.drawn, 1);
+});
+
+// ── Ч2: HD-обложка из исходника магазина (_coverSrc) ─────────
+// Калибровка порога — разовая, на sharp (jpg/avif/webp/png в разных размерах). Тесты здесь
+// не зависят от sharp: пиксели 16×16 рисуются вручную.
+
+const IGDB_SRC = 'https://images.igdb.com/igdb/image/upload/t_cover_big/co9abc.jpg';
+const PS_SRC = 'https://image.api.playstation.com/vulcan/ap/rnd/202406/12/AbC123.png?w=488&fmt=png';
+const ICON = 'https://api.poigraem.shop/image/covers/bf6.jpg';
+const proxied = (raw) => `${internals.API}/igdb/img?url=${encodeURIComponent(raw)}`;
+
+function makePixels({ plate = [15, 15, 15], badge = null, noise = 0, bg = 0, flat = false } = {}) {
+  const w = 16, h = 16;
+  const d = new vmTypedArrays.Uint8ClampedArray(w * h * 4);
+  const clamp = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    let r = 20 + x * 4, g = 40 + y * 3 + bg, b = 96;
+    if (x >= 9 && y < 7) { r = 214; g = 120; b = 44; }
+    if (y >= 12) { [r, g, b] = plate.map((v) => v + bg); }
+    if (badge && x < 4 && y < 2) { [r, g, b] = badge; }
+    const n = noise ? (((x * 7 + y * 13) % 5) - 2) * noise : 0;
+    if (flat) { r = g = b = 128; }
+    d[i] = clamp(r + n); d[i + 1] = clamp(g + n); d[i + 2] = clamp(b + n); d[i + 3] = 255;
+  }
+  return d;
+}
+
+const fpOf = (pixels) => internals._hdFingerprint(pixels, 16, 16);
+
+function sourceBrowser({ patterns = {}, load, width = 300, height = 400, pixelFn } = {}) {
+  const bySrc = new Map(Object.entries(patterns));
+  const canvases = createCanvases({
+    pixels: pixelFn || ((canvas) => {
+      const img = canvas._drawn[0] && canvas._drawn[0].img;
+      return bySrc.get(img && img._src) || makePixels();
+    }),
+  });
+  return installBrowser({ canvases, imageOptions: { load, width, height } });
+}
+
+test('Ч2: отпечаток принимает ту же обложку в лёгкой копии', () => {
+  const m = internals._hdCompareFp(fpOf(makePixels()), fpOf(makePixels({ noise: 1 })));
+  assert.equal(internals._hdFpSame(m), true, JSON.stringify(m));
+});
+
+test('Ч2: отпечаток отклоняет другую плашку издания и значок', () => {
+  const base = fpOf(makePixels());
+  assert.equal(internals._hdFpSame(internals._hdCompareFp(base, fpOf(makePixels({ plate: [201, 162, 39] })))), false);
+  assert.equal(internals._hdFpSame(internals._hdCompareFp(base, fpOf(makePixels({ badge: [201, 162, 39] })))), false);
+});
+
+test('Ч2: отпечаток отклоняет другую обложку', () => {
+  const base = fpOf(makePixels());
+  assert.equal(internals._hdFpSame(internals._hdCompareFp(base, fpOf(makePixels({ bg: 90 })))), false);
+});
+
+test('Ч2: однотонная картинка малоинформативна', () => {
+  assert.equal(internals._hdFpInformative(fpOf(makePixels({ flat: true }))), false);
+  assert.equal(internals._hdFpInformative(fpOf(makePixels())), true);
+});
+
+test('Ч2: разрешённые хосты узнаются по hostname', () => {
+  assert.equal(internals._hdSourceInfo(IGDB_SRC).kind, 'igdb');
+  assert.equal(internals._hdSourceInfo(PS_SRC).kind, 'ps');
+  for (const url of [
+    'https://cdn.images.igdb.com/igdb/image/upload/t_cover_big/x.jpg',
+    'https://images.igdb.com.evil.test/x.jpg',
+    'https://api.poigraem.shop/image/covers/1.jpg',
+    'data:image/jpeg;base64,AAAA',
+    '', null, undefined, 'not a url',
+  ]) {
+    assert.equal(internals._hdSourceInfo(url), null, String(url));
+  }
+});
+
+test('Ч2: IGDB — тот же id, t_cover_small для сравнения и t_1080p для HD', () => {
+  assert.equal(internals._hdIgdbAtSize(IGDB_SRC, 't_cover_small'),
+    'https://images.igdb.com/igdb/image/upload/t_cover_small/co9abc.jpg');
+  assert.equal(internals._hdIgdbAtSize(IGDB_SRC, 't_1080p'),
+    'https://images.igdb.com/igdb/image/upload/t_1080p/co9abc.jpg');
+  assert.equal(internals._hdSourceAt(IGDB_SRC, 't_cover_small'),
+    'https://images.igdb.com/igdb/image/upload/t_cover_small/co9abc.jpg');
+  assert.equal(internals._hdIgdbAtSize('https://images.igdb.com/igdb/image/upload/co9abc.jpg', 't_1080p'), null);
+});
+
+test('Ч2: PS Store — w=300 для сравнения, w=1080 для HD, прочие параметры на месте', () => {
+  const cmp = new URL(internals._hdPsAtWidth(PS_SRC, 300));
+  assert.equal(cmp.hostname, 'image.api.playstation.com');
+  assert.equal(cmp.pathname, '/vulcan/ap/rnd/202406/12/AbC123.png');
+  assert.equal(cmp.searchParams.get('w'), '300');
+  assert.equal(cmp.searchParams.get('fmt'), 'png');
+  const hd = new URL(internals._hdPsAtWidth(PS_SRC, 1080));
+  assert.equal(hd.searchParams.get('w'), '1080');
+  assert.equal(hd.searchParams.get('fmt'), 'png');
+});
+
+test('Ч2: IGDB — совпало, HD берётся исходником t_1080p через прокси', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'source');
+  assert.equal(res.kind, 'igdb');
+  assert.equal(res.url, proxied(fullRaw));
+  assert.ok(res.img);
+  assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
+});
+
+test('Ч2: PS Store — совпало, HD берётся w=1080, сравнение w=300', async () => {
+  const cmpRaw = internals._hdSourceAt(PS_SRC, 300);
+  const fullRaw = internals._hdSourceAt(PS_SRC, 1080);
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  const res = await internals._hdSourceCover(ICON, PS_SRC);
+  assert.equal(res.reason, 'source');
+  assert.equal(res.kind, 'ps');
+  assert.equal(res.url, proxied(fullRaw));
+  assert.equal(new URL(res.url).searchParams.get('url') && new URL(new URL(res.url).searchParams.get('url')).searchParams.get('w'), '1080');
+  assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
+});
+
+test('Ч2: близкая другая обложка остаётся icon, крупный исходник не грузится', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ plate: [201, 162, 39] }),
+  } });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'mismatch');
+  assert.equal(res.url, null);
+  assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч2: неизвестный источник и отсутствие icon — без загрузок и без HD', async () => {
+  let b = sourceBrowser();
+  let res = await internals._hdSourceCover(ICON, 'https://api.poigraem.shop/image/covers/other.jpg');
+  assert.equal(res.reason, 'source-unknown');
+  assert.equal(b.images.requests.length, 0);
+
+  b = sourceBrowser();
+  res = await internals._hdSourceCover(null, IGDB_SRC);
+  assert.equal(res.reason, 'no-icon');
+  assert.equal(b.images.requests.length, 0);
+});
+
+test('Ч2: ошибка загрузки icon (CORS/битый) оставляет icon', async () => {
+  const b = sourceBrowser({ load: (src) => (src === ICON ? 'error' : 'load') });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'icon-load');
+  assert.equal(res.url, null);
+  assert.equal(b.images.requests.length, 1);
+});
+
+test('Ч2: ошибка загрузки уменьшенного исходника оставляет icon', async () => {
+  const cmpUrl = proxied(internals._hdSourceAt(IGDB_SRC, 't_cover_small'));
+  const b = sourceBrowser({ load: (src) => (src === cmpUrl ? 'error' : 'load') });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'compare-load');
+  assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч2: ошибка загрузки самого HD оставляет icon', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullUrl = proxied(internals._hdSourceAt(IGDB_SRC, 't_1080p'));
+  const b = sourceBrowser({
+    patterns: { [ICON]: makePixels(), [proxied(cmpRaw)]: makePixels({ noise: 1 }) },
+    load: (src) => (src === fullUrl ? 'error' : 'load'),
+  });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'hd-load');
+  assert.equal(res.url, null);
+  assert.equal(b.images.requests.length, 3);
+});
+
+test('Ч2: несовместимые пропорции оставляют icon', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpUrl = proxied(cmpRaw);
+  const b = sourceBrowser({
+    patterns: { [ICON]: makePixels(), [cmpUrl]: makePixels({ noise: 1 }) },
+    width: (src) => (src === cmpUrl ? 400 : 300),
+    height: 400,
+  });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'aspect');
+  assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч2: малоинформативный (однотонный) исходник оставляет icon', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const b = sourceBrowser({ patterns: {
+    [ICON]: makePixels({ flat: true }),
+    [proxied(cmpRaw)]: makePixels({ flat: true }),
+  } });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'flat');
+  assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч2: ошибка декодирования пикселей оставляет icon', async () => {
+  const cmpUrl = proxied(internals._hdSourceAt(IGDB_SRC, 't_cover_small'));
+  const b = sourceBrowser({
+    patterns: { [ICON]: makePixels(), [cmpUrl]: makePixels({ noise: 1 }) },
+    pixelFn: (canvas) => {
+      const img = canvas._drawn[0] && canvas._drawn[0].img;
+      if (img && img._src === cmpUrl) throw new Error('decode');
+      return makePixels();
+    },
+  });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'decode');
+  assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч2: таймаут загрузки оставляет icon', async () => {
+  const b = sourceBrowser({ load: () => 'never' });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC, 5);
+  assert.equal(res.reason, 'icon-load');
+  assert.equal(b.images.requests.length, 1);
+});
+
+test('Ч2: icon может быть data:, сравнение идёт по нему', async () => {
+  const icon = 'data:image/jpeg;base64,AAAA';
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const b = sourceBrowser({ patterns: {
+    [icon]: makePixels(),
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  const res = await internals._hdSourceCover(icon, IGDB_SRC);
+  assert.equal(res.reason, 'source');
+  assert.equal(b.images.requests[0].src, icon);
+});
+
+test('Ч2: уже загруженный icon из превью не качается второй раз', async () => {
+  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
+  const b = sourceBrowser({ patterns: {
+    [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(fullRaw)]: makePixels(),
+  } });
+  const iconImg = await new Promise((resolve) => {
+    const img = new b.images.Image();
+    img.onload = () => resolve(img);
+    img.src = ICON;
+  });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC, 8000, iconImg);
+  assert.equal(res.reason, 'source');
+  assert.equal(b.images.requests.filter((r) => r.src === ICON).length, 1);
+  assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
 });
