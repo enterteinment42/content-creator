@@ -28,6 +28,7 @@ function readEvents(t) {
       if (!line.trim()) continue;
       let e; try { e = JSON.parse(line); } catch (err) { continue; } // битая строка — отчёт важнее
       if (e === null || typeof e !== 'object' || Array.isArray(e)) continue;
+      if (typeof e.ts !== 'string') continue; // без даты событие нельзя упорядочить и показать в периоде
       // Дубли: отправка при уходе со страницы уходит на сервер, но очистить буфер
       // выгруженная вкладка уже не успевает — те же события приезжают ещё раз.
       if (e.eid) { if (seen.has(e.eid)) { dup++; continue; } seen.add(e.eid); }

@@ -140,3 +140,18 @@ test('CLI выдаёт пустой отчёт для журнала тольк�
   assert.equal(result.stderr, '');
   assert.equal(result.stdout, 'Журнал пуст: ' + file + '\n');
 });
+
+test('CLI пропускает события без строковой даты ts', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'journal-report-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'no-ts.jsonl');
+  const ok = { eid: 'ok', ts: '2026-09-01T08:15:00Z', event: 'used', feature: 'openStory', device: 'phone' };
+  const lines = [{ eid: 'a', event: 'used', feature: 'x' }, { eid: 'b', ts: 123, event: 'used' }, { eid: 'c', ts: null }, ok];
+  fs.writeFileSync(file, lines.map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  const result = spawnSync(process.execPath, [report, file], { encoding: 'utf8' });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /Событий: 1 · период 2026-09-01T08:15 … 2026-09-01T08:15/);
+});
