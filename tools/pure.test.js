@@ -1158,6 +1158,19 @@ test('Ч4: прозрачный PNG хранится как PNG, а не чёр�
   assert.ok(String(saved.url).startsWith('data:image/png'), saved.url);
 });
 
+test('Ч4: единичные сглаженные пиксели не делают фото PNG (порог доли прозрачности)', async () => {
+  const edge = (canvas, x, y, w, h) => {
+    const d = new vmTypedArrays.Uint8ClampedArray(w * h * 4).fill(255);
+    d[3] = 0; // один прозрачный пиксель из тысяч
+    return d;
+  };
+  const canvases = createCanvases({ pixels: edge });
+  installBrowser({ canvases, imageOptions: { load: () => 'load', width: 400, height: 600 } });
+  const saved = await internals._coverChoiceSet({ id: 3, title: 'Edge', _platform: 'PS5' }, 'data:image/png;base64,AAAA');
+  assert.equal(saved.ok, true);
+  assert.ok(String(saved.url).startsWith('data:image/jpeg'), saved.url);
+});
+
 test('Ч4: data: ужимается в JPEG до 1080px без апскейла', async () => {
   const canvases = createCanvases({ pixels: opaquePixels });
   installBrowser({ canvases, imageOptions: { load: () => 'load', width: 2000, height: 3000 } });

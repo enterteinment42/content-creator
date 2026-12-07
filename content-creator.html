@@ -2348,7 +2348,11 @@ function _coverChoiceSet(g,url,explicitKey){
           let hasAlpha=false;
           try{
             const px=ctx.getImageData(0,0,c.width,c.height).data;
-            for(let i=3;i<px.length;i+=4){ if(px[i]<255){ hasAlpha=true; break; } }
+            // Считаем заметно прозрачные пиксели (альфа < 250) — доля > 0,5 %; единичные сглаженные края
+            // не должны уводить обычное фото в тяжёлый PNG (квота localStorage ~5 МБ).
+            let clear=0;
+            for(let i=3;i<px.length;i+=4){ if(px[i]<250) clear++; }
+            hasAlpha=clear>(px.length/4)*0.005;
           }catch(e){ hasAlpha=/^data:image\/(png|webp|gif)/i.test(url); }
           out=hasAlpha?c.toDataURL('image/png'):c.toDataURL('image/jpeg',0.85);
         }catch(e){ return fail('encode'); }
