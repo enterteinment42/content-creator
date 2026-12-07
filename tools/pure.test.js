@@ -196,8 +196,8 @@ function createCanvases({ pixels = null } = {}) {
           },
         };
       },
-      toDataURL() {
-        return 'data:image/jpeg;base64,';
+      toDataURL(type) {
+        return `data:${type || 'image/png'};base64,`;
       },
     };
     created.push(canvas);
@@ -1147,8 +1147,19 @@ test('Ч4: HTTP(S) хранится ровно в виде URL пикера', as
   assert.equal(raw.url, url);
 });
 
+const opaquePixels = (canvas, x, y, w, h) => new vmTypedArrays.Uint8ClampedArray(w * h * 4).fill(255);
+
+test('Ч4: прозрачный PNG хранится как PNG, а не чёрный JPEG (ревью 07.12)', async () => {
+  const canvases = createCanvases(); // пиксели по умолчанию нулевые: альфа 0
+  installBrowser({ canvases, imageOptions: { load: () => 'load', width: 400, height: 600 } });
+  const g = { id: 2, title: 'Alpha', _platform: 'PS5' };
+  const saved = await internals._coverChoiceSet(g, 'data:image/png;base64,AAAA');
+  assert.equal(saved.ok, true);
+  assert.ok(String(saved.url).startsWith('data:image/png'), saved.url);
+});
+
 test('Ч4: data: ужимается в JPEG до 1080px без апскейла', async () => {
-  const canvases = createCanvases();
+  const canvases = createCanvases({ pixels: opaquePixels });
   installBrowser({ canvases, imageOptions: { load: () => 'load', width: 2000, height: 3000 } });
   const g = { id: 1, title: 'Game', _platform: 'PS5' };
   const big = await internals._coverChoiceSet(g, 'data:image/png;base64,AAAA');

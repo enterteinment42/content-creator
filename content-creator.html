@@ -2343,7 +2343,15 @@ function _coverChoiceSet(g,url,explicitKey){
         if(!ctx) return fail('canvas');
         ctx.drawImage(img,0,0,c.width,c.height);
         let out;
-        try{ out=c.toDataURL('image/jpeg',0.85); }catch(e){ return fail('encode'); }
+        try{
+          // Прозрачность (PNG/WebP с альфой) в JPEG стала бы чёрным фоном — такую обложку храним как PNG.
+          let hasAlpha=false;
+          try{
+            const px=ctx.getImageData(0,0,c.width,c.height).data;
+            for(let i=3;i<px.length;i+=4){ if(px[i]<255){ hasAlpha=true; break; } }
+          }catch(e){ hasAlpha=/^data:image\/(png|webp|gif)/i.test(url); }
+          out=hasAlpha?c.toDataURL('image/png'):c.toDataURL('image/jpeg',0.85);
+        }catch(e){ return fail('encode'); }
         resolve(write(out));
       }catch(e){ fail('encode'); }
     };
