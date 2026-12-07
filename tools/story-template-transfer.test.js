@@ -891,3 +891,295 @@ test('«Постер» и «Неон» дают одинаковый плоск�
   assert.equal(neon.events[0][1].tpl, 'neon');
   assert.equal(poster.events[0][1].els, neon.events[0][1].els);
 });
+
+// Ч5: краевые случаи. Каждый сценарий фиксирует ТЕКУЩЕЕ поведение переноса, а не желаемое:
+// выключенный QR/логотип, игра без адреса, отсутствие скидки и т. п. не должны создавать элементы
+// и не должны дёргать сеть (Image) лишний раз. Боевой HTML не меняем.
+
+test('край: выключенный QR не создаёт элемент и не грузит картинку', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    discount: 25,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: { [story.api._stDK(game)]: 'Короткое описание' },
+    descGame: 0,
+    descOn: true,
+    qrOn: false,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  const types = Array.from(story.api._stEls, (el) => el.type);
+  assert.ok(!types.includes('qr'), 'при _stQrOn=false элемента qr нет');
+  assert.deepEqual(types, ['overlay', 'overlay', 'overlay', 'price', 'sticker'], 'остаются плашка, заголовок, описание, цена, скидка');
+  assert.equal(story.images.length, 0, 'QR выключен — картинка не запрашивается');
+  assert.deepEqual(story.errors, [], 'ошибок нет');
+});
+
+test('край: игра без _gameUrl и без id не даёт QR и не грузит картинку', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    title: 'Игра Без Адреса',
+    plat: 'PS5',
+    priceRUB: 1990,
+  };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: {},
+    descOn: false,
+    qrOn: true,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  const types = Array.from(story.api._stEls, (el) => el.type);
+  assert.ok(!types.includes('qr'), 'нет адреса игры — нет QR');
+  assert.deepEqual(types, ['overlay', 'overlay', 'price'], 'плашка, заголовок и цена без адреса');
+  assert.equal(story.images.length, 0, 'без адреса картинка QR не заказывается');
+  const price = story.api._stEls.find((el) => el.type === 'price');
+  assert.equal(price._gu, '', 'цена без адреса игры (_gu пустой)');
+});
+
+test('край: _stDescOn=false — описания нет, даже если короткий текст задан', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    discount: 25,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: { [story.api._stDK(game)]: 'Короткое описание' },
+    descGame: 0,
+    descOn: false,
+    qrOn: true,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  assert.equal(
+    story.api._stEls.filter((el) => el.type === 'overlay' && el.fontSize === 30).length,
+    0,
+    'при _stDescOn=false описания нет',
+  );
+  const types = Array.from(story.api._stEls, (el) => el.type);
+  assert.deepEqual(types, ['overlay', 'overlay', 'price', 'sticker', 'qr'], 'плашка, заголовок, цена, скидка, QR');
+});
+
+test('край: игра без discount не даёт стикер скидки', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: { [story.api._stDK(game)]: 'Короткое описание' },
+    descGame: 0,
+    descOn: true,
+    qrOn: true,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  assert.equal(story.api._stEls.filter((el) => el.type === 'sticker').length, 0, 'без discount стикера нет');
+  assert.deepEqual(
+    Array.from(story.api._stEls, (el) => el.type),
+    ['overlay', 'overlay', 'overlay', 'price', 'qr'],
+    'плашка, заголовок, описание, цена, QR',
+  );
+});
+
+test('край: _stLogoPos=none — логотипа в элементах нет', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    discount: 25,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  const logoImg = { width: 128, height: 128 };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: {},
+    descOn: false,
+    qrOn: true,
+    logoImg,
+    logoUrl: 'https://example.test/logo.png',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  assert.equal(story.api._stEls.filter((el) => el.type === 'logo').length, 0, 'при _stLogoPos=none логотипа нет');
+  // Логотип уже загружен и повторно не запрашивается; единственная загрузка — QR.
+  assert.equal(story.images.length, 1, 'картинка только на QR');
+});
+
+// Гонка с асинхронной загрузкой логотипа: перенос смотрит на _stLogoImg, а не на _stLogoUrl.
+// Если открыть сторис и сразу нажать «Доработать», картинка логотипа ещё не пришла — элемента нет,
+// хотя URL и позиция заданы. Это текущее поведение; кандидат в новую карточку, код не меняем.
+test('край: логотип ещё не загружен (_stLogoImg=null) — элемента logo нет, хотя URL задан', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: {},
+    descOn: false,
+    qrOn: false,
+    logoImg: null,
+    logoUrl: 'https://example.test/logo.png',
+    logoPos: 'tr',
+  });
+
+  story.api._stTemplateToEditor();
+
+  assert.equal(
+    story.api._stEls.filter((el) => el.type === 'logo').length,
+    0,
+    'при _stLogoImg=null элемента logo нет — гонка с асинхронной загрузкой',
+  );
+  assert.equal(story.images.length, 0, 'логотип по URL перенос не догружает');
+});
+
+test('край: _stGameCount=3 при двух слотах — обрабатываются две игры, журнал пишет 3', () => {
+  const story = loadStory({ confirmResult: true });
+  const game1 = { id: 1, title: 'Игра Один', plat: 'PS5', priceRUB: 1990, _gameUrl: 'https://poigraem.shop/?game=1' };
+  const game2 = { id: 2, title: 'Игра Два', plat: 'PS4', priceRUB: 2490, _gameUrl: 'https://poigraem.shop/?game=2' };
+  setStoryState(story, {
+    games: [game1, game2],
+    els: [],
+    gameCount: 3,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: {},
+    descOn: false,
+    qrOn: false,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  // По три элемента на игру (плашка, заголовок, цена), третьей игры нет.
+  assert.equal(story.api._stEls.length, 6, 'обработаны только две игры из двух слотов');
+  const prices = story.api._stEls.filter((el) => el.type === 'price');
+  assert.deepEqual(
+    Array.from(prices, (el) => el._gu),
+    [game1._gameUrl, game2._gameUrl],
+    'цены двух слотов, третьей нет',
+  );
+  assert.equal(story.api._stGameCount, 3, 'запрошенное число игр не изменилось');
+  // Текущее расхождение журнала: событие пишет _stGameCount (3), а не фактическое n (2).
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(story.events[0])),
+    ['used', { feature: 'templateToEditor', tpl: 'poster', els: 6, gameCount: 3 }],
+    'журнал завышает число игр до запрошенного, а не фактического',
+  );
+});
+
+test('край: сбой загрузки QR — элемент остаётся, картинки нет, журнал и тост пишут ошибку', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  setStoryState(story, {
+    games: [game],
+    els: [],
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: {},
+    descOn: false,
+    qrOn: true,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  assert.equal(story.images.length, 1, 'QR заказал одну картинку');
+  const qr = story.api._stEls.find((el) => el.type === 'qr');
+  assert.ok(qr, 'элемент qr создан до загрузки картинки');
+  assert.equal(qr.imgEl, null, 'картинка ещё не пришла');
+  assert.deepEqual([story.errors.length, story.toasts.length], [0, 0], 'до сбоя журнал и тосты пусты');
+
+  // Подменяем загрузку: картинка отвалилась.
+  story.images[0].fail();
+
+  assert.ok(story.api._stEls.includes(qr), 'элемент qr остаётся в раскладке после сбоя');
+  assert.equal(qr.imgEl, null, 'imgEl остаётся пустым');
+  assert.equal(story.errors.length, 1, 'журнал получил одну ошибку загрузки');
+  const [kind, message, detail] = story.errors[0];
+  assert.equal(kind, 'img_load');
+  assert.match(message, /story_el_img/, 'этап ошибки — story_el_img');
+  assert.equal(detail.stage, 'story_el_img');
+  assert.equal(detail.elType, 'qr', 'ошибка помечена типом элемента qr');
+  assert.equal(detail.proxied, true, 'адрес QR идёт через прокси /igdb/img');
+  assert.equal(story.toasts.length, 1, 'человеку показан один тост');
+  assert.match(story.toasts[0][0], /QR/, 'тост говорит про QR');
+  assert.equal(story.images.length, 1, 'повторной загрузки на ту же ошибку нет');
+});
