@@ -1742,6 +1742,81 @@ test('Ч6: сброс убирает запись только этой игры
 });
 
 
+test('N-189: перетаскивание во время кодирования отменяет позднюю запись', async () => {
+  let dataLoads = 0;
+  const b = installBrowser({
+    canvases: createCanvases({ pixels: opaquePixels }),
+    imageOptions: {
+      load: (src) => {
+        if (String(src).startsWith('data:')) { dataLoads++; return dataLoads === 1 ? 'load' : 'manual'; }
+        return 'load';
+      },
+      width: 2000,
+      height: 3000,
+    },
+  });
+  stubUi();
+  try {
+    setCollageSlots([collageSlot()]);
+    evaluate(`_pickerTarget = 'collage'; _pickerSlot = 0; _pickerSlotObj = collageCovers[0]; _pickerSource = 'file'; _pickerTitle = 'Battlefield 6';`);
+    evaluate(`_pickerApply('data:image/png;base64,AAAA');`);
+    await waitFor(() => b.images.requests.length >= 2);
+    const decode = b.images.requests[b.images.requests.length - 1];
+
+    // Разовая правка перетаскиванием (N-107): картинка в слоте новая, в хранилище её не пишут.
+    const DRAG = 'data:image/png;base64,DRAG';
+    evaluate(`_covBump(collageCovers[0]); collageCovers[0].img = ${JSON.stringify(DRAG)}; collageCovers[0].imgEl = {};`);
+    decode.width = decode.naturalWidth = 2000;
+    decode.height = decode.naturalHeight = 3000;
+    decode.onload();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(internals._coverChoiceGet(BF6), null, 'позднее кодирование не пишет старую обложку');
+    assert.equal(evaluate('collageCovers[0].img'), DRAG);
+  } finally {
+    restoreUi();
+  }
+});
+
+test('N-189: отказ хранилища после кодирования оставляет обложку в слоте и говорит тостом', async () => {
+  let dataLoads = 0;
+  const storage = createStorage({}, { failWrites: true });
+  const b = installBrowser({
+    storage,
+    canvases: createCanvases({ pixels: opaquePixels }),
+    imageOptions: {
+      load: (src) => {
+        if (String(src).startsWith('data:')) { dataLoads++; return dataLoads === 1 ? 'load' : 'manual'; }
+        return 'load';
+      },
+      width: 2000,
+      height: 3000,
+    },
+  });
+  stubUi();
+  const toasts = captureToasts();
+  const PICKED = 'data:image/png;base64,AAAA';
+  try {
+    setStorySlots([storySlot()]);
+    evaluate(`_pickerTarget = 'story'; _pickerSlot = 0; _pickerSlotObj = _stG[0]; _pickerSource = 'file'; _pickerTitle = 'Battlefield 6';`);
+    evaluate(`_pickerApply(${JSON.stringify(PICKED)});`);
+    await waitFor(() => b.images.requests.length >= 2);
+    const decode = b.images.requests[b.images.requests.length - 1];
+    decode.width = decode.naturalWidth = 2000;
+    decode.height = decode.naturalHeight = 3000;
+    decode.onload();
+    await waitFor(() => toasts.all().length > 0);
+
+    assert.equal(evaluate('_stG[0].imgUrl'), PICKED, 'текущее состояние слота не откатилось');
+    assert.equal(evaluate('_stG[0]._replaced'), true);
+    assert.match(toasts.last(), /сохранить/i);
+    assert.equal(internals._coverChoiceGet(BF6), null);
+  } finally {
+    restoreUi();
+  }
+});
+
+
 // ── Ч8: аудит каталога на общем выборе ─────────────────────
 // tools/catalog-audit.js не держит второй алгоритм: он вызывает _hdPickCover с saved:false
 // (ручной выбор браузера владельца не читается) и своим retry-обработчиком IGDB.
