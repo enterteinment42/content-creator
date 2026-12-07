@@ -712,3 +712,182 @@ test('расхождение: описание переносится у каж�
   );
   assert.equal(story.api._stDescGame, 1, '_stDescGame не изменён');
 });
+
+// Ч4: перенос не должен трогать сам шаблон. Фон и обложки живут в слотах (_stG[i].imgUrl/imgEl/bg/
+// bgColor/transform) и рисуются _stDrawBg; в элементах редактора их нет. «Исходная раскладка» — не
+// снимок: шаблон каждый раз пересчитывается из состояния слотов и настроек.
+test('шаблон не разрушается: фон и обложки остаются в слотах, раскладка пересчитывается из состояния', () => {
+  const story = loadStory({ confirmResult: true });
+  const imgEl1 = { width: 640, height: 360 };
+  const imgEl2 = { width: 320, height: 320 };
+  const transform1 = { ox: 12, oy: -8, scale: 1.25 };
+  const transform2 = { ox: -20, oy: 6, scale: 0.85 };
+  const slot1 = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+    imgUrl: 'https://example.test/cover-1.jpg',
+    imgEl: imgEl1,
+    bg: 'image',
+    bgColor: '#102030',
+    transform: transform1,
+  };
+  const slot2 = {
+    id: 2,
+    title: 'Игра Два',
+    plat: 'PS4',
+    priceRUB: 2490,
+    _gameUrl: 'https://poigraem.shop/?game=2',
+    imgUrl: 'https://example.test/cover-2.jpg',
+    imgEl: imgEl2,
+    bg: 'custom',
+    bgColor: '#405060',
+    transform: transform2,
+  };
+  const logoImg = { width: 128, height: 128 };
+  setStoryState(story, {
+    games: [slot1, slot2],
+    els: [],
+    sel: 0,
+    mode: 'templates',
+    gameCount: 2,
+    tplId: 'hero',
+    bgStyle: 'glow',
+    shortDescs: {},
+    descGame: 0,
+    descOn: true,
+    qrOn: true,
+    logoImg,
+    logoUrl: 'https://example.test/logo.png',
+    logoPos: 'tr',
+  });
+  const before = {
+    games: story.api._stG,
+    gameCount: story.api._stGameCount,
+    tplId: story.api._stTplId,
+    bgStyle: story.api._stBgStyle,
+    descOn: story.api._stDescOn,
+    qrOn: story.api._stQrOn,
+    logoUrl: story.api._stLogoUrl,
+    logoPos: story.api._stLogoPos,
+  };
+
+  story.api._stTemplateToEditor();
+
+  // Слоты — те же объекты, их картинки и трансформации — те же вложенные объекты.
+  assert.equal(story.api._stG, before.games, 'массив слотов остался тем же');
+  assert.equal(story.api._stG.length, 2, 'оба слота на месте');
+  assert.equal(story.api._stG[0], slot1, 'первый слот — тот же объект');
+  assert.equal(story.api._stG[1], slot2, 'второй слот — тот же объект');
+  assert.equal(slot1.imgEl, imgEl1, 'обложка первого слота не пересоздана');
+  assert.equal(slot2.imgEl, imgEl2, 'обложка второго слота не пересоздана');
+  assert.equal(slot1.transform, transform1, 'трансформация первого слота не пересоздана');
+  assert.equal(slot2.transform, transform2, 'трансформация второго слота не пересоздана');
+  assert.equal(slot1.imgUrl, 'https://example.test/cover-1.jpg', 'адрес обложки первого слота не изменён');
+  assert.equal(slot2.imgUrl, 'https://example.test/cover-2.jpg', 'адрес обложки второго слота не изменён');
+  assert.equal(slot1.bg, 'image', 'режим фона первого слота не изменён');
+  assert.equal(slot2.bg, 'custom', 'режим фона второго слота не изменён');
+  assert.equal(slot1.bgColor, '#102030', 'цвет фона первого слота не изменён');
+  assert.equal(slot2.bgColor, '#405060', 'цвет фона второго слота не изменён');
+  assert.deepEqual(slot1.transform, { ox: 12, oy: -8, scale: 1.25 }, 'содержимое трансформации не изменено');
+  assert.deepEqual(slot2.transform, { ox: -20, oy: 6, scale: 0.85 }, 'содержимое второй трансформации не изменено');
+
+  // Настройки шаблона и шапки не тронуты.
+  assert.equal(story.api._stGameCount, before.gameCount);
+  assert.equal(story.api._stTplId, before.tplId);
+  assert.equal(story.api._stBgStyle, before.bgStyle);
+  assert.equal(story.api._stDescOn, before.descOn);
+  assert.equal(story.api._stQrOn, before.qrOn);
+  assert.equal(story.api._stLogoUrl, before.logoUrl);
+  assert.equal(story.api._stLogoPos, before.logoPos);
+
+  // Фон и обложки не превращаются в элементы редактора: они остаются в слотах.
+  const types = new Set(Array.from(story.api._stEls, (el) => el.type));
+  for (const forbidden of ['image', 'cover', 'bg']) {
+    assert.ok(!types.has(forbidden), `элемента «${forbidden}» в редакторе нет — фон и обложка живут в слотах`);
+  }
+  assert.deepEqual(
+    Array.from(types).sort(),
+    ['logo', 'overlay', 'price', 'qr'],
+    'в элементах только текст, цена, QR и логотип',
+  );
+
+  // «Шаблоны» ←→ «Редактор»: элементы не очищаются, слоты и настройки прежние, режим меняется.
+  const elsAfterTransfer = story.api._stEls;
+  story.api._stSetMode('templates');
+  assert.equal(story.api._stMode, 'templates', 'вернулись в шаблоны');
+  assert.equal(story.api._stEls, elsAfterTransfer, 'возврат в шаблоны не очищает раскладку редактора');
+  assert.equal(story.api._stG, before.games, 'слоты те же после возврата в шаблоны');
+  assert.equal(story.api._stTplId, before.tplId, 'шаблон тот же после возврата');
+  assert.equal(story.api._stBgStyle, before.bgStyle, 'фон шаблона тот же после возврата');
+
+  story.api._stSetMode('editor');
+  assert.equal(story.api._stMode, 'editor', 'вернулись в редактор');
+  assert.equal(story.api._stEls, elsAfterTransfer, 'возврат в редактор не пересоздаёт раскладку');
+  assert.equal(story.api._stG, before.games, 'слоты те же после возврата в редактор');
+
+  // Раскладка не хранится снимком: второй перенос берёт НОВОЕ состояние слота (изменили цену и
+  // название), а не прежнюю картинку. Значит шаблон каждый раз пересчитывается из состояния.
+  slot1.title = 'Игра Один (обновлено)';
+  slot1.priceRUB = 990;
+  story.api._stTemplateToEditor();
+  assert.notEqual(story.api._stEls, elsAfterTransfer, 'повторный перенос заменяет массив элементов');
+  const refreshedTitles = Array.from(story.api._stEls, (el) => el.text);
+  assert.ok(refreshedTitles.includes('Игра Один (обновлено) (PS5)'), 'новое название слота попало в раскладку');
+  assert.ok(refreshedTitles.includes(story.api._stPriceTxt(990)), 'новая цена слота попала в раскладку');
+});
+
+// Ч4/FORK-1: любой выбранный шаблон даёт один и тот же плоский набор «Карточки». Это факт для
+// развилки о видимом формате после переноса, а не желаемое поведение — код не меняем.
+test('«Постер» и «Неон» дают одинаковый плоский набор элементов', () => {
+  const makeStory = (tplId, bgStyle) => {
+    const story = loadStory({ confirmResult: true });
+    const game1 = {
+      id: 1,
+      title: 'Игра Один',
+      plat: 'PS5',
+      priceRUB: 1990,
+      discount: 25,
+      _gameUrl: 'https://poigraem.shop/?game=1',
+    };
+    const game2 = {
+      id: 2,
+      title: 'Игра Два',
+      plat: 'PS4',
+      priceRUB: 2490,
+      _gameUrl: 'https://poigraem.shop/?game=2',
+    };
+    setStoryState(story, {
+      games: [game1, game2],
+      els: [],
+      gameCount: 2,
+      tplId,
+      bgStyle,
+      shortDescs: { [story.api._stDK(game1)]: 'Описание первой' },
+      descGame: 0,
+      descOn: true,
+      qrOn: true,
+      logoImg: { width: 128, height: 128 },
+      logoUrl: 'https://example.test/logo.png',
+      logoPos: 'tr',
+    });
+    story.api._stTemplateToEditor();
+    return story;
+  };
+
+  const poster = makeStory('poster', 'blur');
+  const neon = makeStory('neon', 'glow');
+
+  assert.equal(poster.api._stEls.length, neon.api._stEls.length, 'одинаковое число элементов');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(poster.api._stEls)),
+    JSON.parse(JSON.stringify(neon.api._stEls)),
+    'элементы совпадают: композиция выбранного шаблона не переносится, оба дают «Карточки»',
+  );
+  // Журнал различает только исходный шаблон — набор элементов от него не зависит.
+  assert.equal(poster.events[0][1].tpl, 'poster');
+  assert.equal(neon.events[0][1].tpl, 'neon');
+  assert.equal(poster.events[0][1].els, neon.events[0][1].els);
+});
