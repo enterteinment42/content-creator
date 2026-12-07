@@ -531,6 +531,9 @@
       </div>
       <div id="cc-ps-results" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(80px,1fr));gap:6px;max-height:300px;overflow-y:auto"></div>
     </div>
+    <div style="display:flex;justify-content:flex-end;padding:8px 12px;border-top:1px solid var(--border)">
+      <button id="cc-picker-reset" onclick="_pickerResetChoice()" style="display:none;background:rgba(240,160,32,.12);border:1px solid rgba(240,160,32,.4);color:var(--accent);border-radius:5px;padding:4px 10px;font-size:11px;cursor:pointer" title="Убрать запомненную обложку этой игры и вернуть автоподбор">↺ Вернуть автоподбор</button>
+    </div>
   </div>
 </div>
 
@@ -2056,10 +2059,6 @@ function _hdQueries(title){
   const editionTitle=_cleanEditionTitle(title);
   return [consoleTitle, editionTitle===consoleTitle ? '' : editionTitle].filter(Boolean);
 }
-// FORK-1: при включении заменяем обложку отдельного издания только при совпадении игры и издания.
-const _HD_REQUIRE_MATCHING_EDITION=false;
-// FORK-2: при включении принимаем low для Double Pack, если совпали обе игры сборника.
-const _HD_ALLOW_MATCHING_DOUBLE_PACK=false;
 function _hdEdition(title){
   if(typeof title!=='string'||title.includes('+')) return null;
   const name=_hdPlain(_editionAfterTitle(title)).toLowerCase().replace(/['’`]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
@@ -2080,37 +2079,422 @@ function _hdDoublePackMatches(title, matched){
     && requested.every((name,i)=>name && name===found[i]);
 }
 // Отображаемое название сохраняет сведения об издании и играх в сборнике.
-function _hdAcceptCandidate(title, q, j,
-    requireMatchingEdition=_HD_REQUIRE_MATCHING_EDITION,
-    allowMatchingDoublePack=_HD_ALLOW_MATCHING_DOUBLE_PACK){
-  const matchingDoublePack=allowMatchingDoublePack && j?.cover && j.confidence==='low'
-    && _hdDoublePackMatches(title,j.matched);
+// Проверки издания и Double Pack (бывшие FORK-1/2 карточки N-77) включены всегда:
+// их получает только IGDB-поиск для игры без _coverSrc, когда магазин не дал исходник.
+function _hdAcceptCandidate(title, q, j){
+  const matchingDoublePack=!!(j?.cover && j.confidence==='low'
+    && _hdDoublePackMatches(title,j.matched));
   if(!matchingDoublePack&&!_hdAccept(q,j)) return false;
-  if(!requireMatchingEdition) return true;
   const requested=_hdEdition(title);
   if(!requested) return true;
   const found=_hdEdition(j.matched);
   return !!found && requested.game===found.game && requested.edition===found.edition;
 }
-async function _hdCoverUrl(title){
-  if(!title) return null;
+// Один проход поиска IGDB. Общий для _hdCoverUrl, нового автоподбора (_hdPickCover)
+// и аудита каталога: аудит передаёт свой retry-обработчик через opts.search,
+// чтобы не заводить второй алгоритм выбора. Возвращает {url, tries} — попытки нужны отчёту.
+async function _hdCoverSearch(title, opts){
+  const o=opts||{};
+  const search=typeof o.search==='function'?o.search:null;
+  if(!title) return {url:null,tries:[]};
+  const tries=[];
   let lastQ=null, lastConf=null, lastMatched=null; // для журнала: почему HD не поехал
   for(const q of _hdQueries(title)){
+    let j=null;
     try{
-      const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`);
-      const j=await r.json();
-      lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
-      if(_hdAcceptCandidate(title,q,j)){
-        jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
-        const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
-        return `${API}/igdb/img?url=${encodeURIComponent(big)}`;
-      }
-    }catch(e){ jError('hd_cover',e&&e.message,{title,q}); }
+      if(search) j=await search(q,title);
+      else { const r=await fetch(`${API}/igdb/cover?name=${encodeURIComponent(q)}`); j=await r.json(); }
+    }catch(e){
+      jError('hd_cover',e&&e.message,{title,q});
+      tries.push({q,error:(e&&e.message)||'error'});
+      continue;
+    }
+    lastQ=q; lastConf=(j&&j.confidence)||null; lastMatched=(j&&j.matched)||null;
+    const row={q,confidence:lastConf,matched:lastMatched,cover:!!(j&&j.cover)};
+    if(j&&j.error) row.error=j.error;
+    tries.push(row);
+    if(_hdAcceptCandidate(title,q,j)){
+      jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
+      const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
+      return {url:`${API}/igdb/img?url=${encodeURIComponent(big)}`,tries};
+    }
   }
   // Тихая деградация до мыльной 264px-обложки из снапшота: до журнала этого не
   // было видно вообще — ни какие игры страдают, ни почему матч не прошёл.
   jEvent('hd_miss',{title,q:lastQ,confidence:lastConf,matched:lastMatched});
+  return {url:null,tries};
+}
+async function _hdCoverUrl(title){
+  const r=await _hdCoverSearch(title);
+  return r.url;
+}
+// ── HD-обложка из исходника магазина (_coverSrc) ───────────
+// Магазин уже выбрал верную обложку и записал её исходник в снапшот (_coverSrc): IGDB t_cover_big,
+// PS Store image.api.playstation.com. icon — лёгкая копия той же обложки. Если icon и уменьшенный
+// исходник совпали грубым отпечатком — берём исходник крупно, без поиска IGDB. Не совпали — значит,
+// обложку в админке заменили руками (старый _coverSrc остаётся), и правильно взять icon как есть.
+// Неизвестный хост/битый адрес/ошибка загрузки/сомнение отпечатка тоже оставляют icon.
+const _HD_IGDB_HOST='images.igdb.com', _HD_PS_HOST='image.api.playstation.com';
+// Порог отпечатка: консервативный (при сомнении остаётся icon). Числа подобраны разовой
+// калибровкой на парах «та же обложка в другом размере и формате (jpeg/avif/webp/png)» против
+// «другая обложка», «другая плашка/логотип издания», «кроп». dHash тут шумен на перекодировании
+// (одинаковая картинка даёт больше расхождения, чем разные), поэтому он считается только для
+// журнала/аудита и в приём не входит; решают средняя разница яркости, блоки 4×4 (меняющаяся
+// плашка) и средний цвет. Мелкая правка только текста на плашке на 16×16 неразличима — такой
+// редкий случай остаётся за живой проверкой владельца (сторис/коллаж глазами).
+const _HD_FP={aspect:0.06,a:24,mad:3.2,block:20,color:6,std:6};
+// Разрешённые хосты узнаём по hostname; остальные источники — без HD.
+function _hdSourceInfo(url){
+  if(typeof url!=='string'||!url) return null;
+  let host='';
+  try{ host=new URL(url,location.href).hostname.toLowerCase(); }catch(e){ return null; }
+  if(host===_HD_IGDB_HOST) return {kind:'igdb',host};
+  if(host===_HD_PS_HOST) return {kind:'ps',host};
   return null;
+}
+// Подмена размера, id/прочие параметры сохраняются. Неожиданный адрес → null (тогда icon).
+function _hdIgdbAtSize(url,size){
+  const re=/\/(t_[a-z0-9_]+)\//i;
+  if(!re.test(String(url))) return null;
+  return String(url).replace(re,`/${size}/`);
+}
+function _hdPsAtWidth(url,width){
+  try{
+    const u=new URL(url);
+    u.searchParams.set('w',String(width));
+    return u.toString();
+  }catch(e){ return null; }
+}
+// Адрес исходника нужного размера: IGDB — t_cover_small для сравнения / t_1080p для HD;
+// PS Store — параметр w=300 / w=1080.
+function _hdSourceAt(url,size){
+  const info=_hdSourceInfo(url);
+  if(!info) return null;
+  return info.kind==='igdb' ? _hdIgdbAtSize(url,size) : _hdPsAtWidth(url,size);
+}
+// Загрузка картинки с CORS и таймаутом. data: не уходит в журнал (см. _imgFail).
+function _hdLoadImage(url,timeoutMs=8000){
+  return new Promise(resolve=>{
+    if(!url) return resolve(null);
+    const img=new Image(); img.crossOrigin='anonymous';
+    let done=false,timer=null;
+    const finish=v=>{ if(done) return; done=true; if(timer!=null&&typeof clearTimeout==='function') clearTimeout(timer); img.onload=null; img.onerror=null; resolve(v); };
+    if(typeof setTimeout==='function') timer=setTimeout(()=>finish(null),timeoutMs);
+    img.onload=()=>finish(img);
+    img.onerror=()=>finish(null);
+    img.src=url;
+  });
+}
+// Рисуем на маленький canvas (16×16) и читаем пиксели. Tainted canvas / битый файл → null.
+function _hdPixels(img){
+  try{
+    const c=document.createElement('canvas'); c.width=16; c.height=16;
+    const x=c.getContext('2d'); if(!x) return null;
+    x.drawImage(img,0,0,16,16);
+    return x.getImageData(0,0,16,16);
+  }catch(e){ return null; }
+}
+// Грубый отпечаток: средний хэш (aHash), горизонтальный dHash, яркость по пикселям,
+// средний цвет блока 4×4 (ловит смену плашки/логотипа издания) и средний цвет картинки.
+function _hdFingerprint(data,w,h){
+  if(!data||!w||!h) return null;
+  const n=w*h, lum=new Array(n), px=[];
+  let sr=0,sg=0,sb=0;
+  for(let i=0;i<n;i++){
+    const r=data[i*4],g=data[i*4+1],b=data[i*4+2];
+    lum[i]=0.299*r+0.587*g+0.114*b;
+    px.push([r,g,b]); sr+=r; sg+=g; sb+=b;
+  }
+  let mean=0;
+  for(let i=0;i<n;i++) mean+=lum[i];
+  mean/=n;
+  const a=lum.map(v=>v>mean?1:0), d=[];
+  for(let y=0;y<h;y++) for(let x=0;x<w-1;x++) d.push(lum[y*w+x]>lum[y*w+x+1]?1:0);
+  const blocks=[];
+  const bw=Math.max(1,Math.floor(w/4)), bh=Math.max(1,Math.floor(h/4));
+  for(let by=0;by<4;by++) for(let bx=0;bx<4;bx++){
+    let br=0,bg=0,bb=0,cnt=0;
+    for(let y=by*bh;y<Math.min(h,(by+1)*bh);y++) for(let x=bx*bw;x<Math.min(w,(bx+1)*bw);x++){
+      const p=px[y*w+x]; br+=p[0]; bg+=p[1]; bb+=p[2]; cnt++;
+    }
+    blocks.push(cnt?{r:br/cnt,g:bg/cnt,b:bb/cnt}:{r:0,g:0,b:0});
+  }
+  return {w,h,lum,a,d,blocks,r:sr/n,g:sg/n,b:sb/n};
+}
+function _hdFingerprintImg(img){ const p=_hdPixels(img); return p?_hdFingerprint(p.data,p.width,p.height):null; }
+function _hdAspectOk(a,b){
+  const ar=x=>x&&x.naturalWidth&&x.naturalHeight?x.naturalWidth/x.naturalHeight:0;
+  const x=ar(a),y=ar(b);
+  if(!x||!y) return false;
+  return Math.abs(x-y)/Math.max(x,y)<=_HD_FP.aspect;
+}
+// Однотонная заглушка не даёт отпечатка — по ней нельзя решать ничего.
+function _hdFpInformative(fp){
+  if(!fp||!fp.lum.length) return false;
+  let m=0; for(const v of fp.lum) m+=v; m/=fp.lum.length;
+  let v=0; for(const x of fp.lum){ const t=x-m; v+=t*t; }
+  return Math.sqrt(v/fp.lum.length)>=_HD_FP.std;
+}
+function _hdCompareFp(a,b){
+  if(!a||!b||a.w!==b.w||a.h!==b.h||a.lum.length!==b.lum.length) return null;
+  let aDist=0,dDist=0,mad=0;
+  for(let i=0;i<a.a.length;i++) if(a.a[i]!==b.a[i]) aDist++;
+  for(let i=0;i<a.d.length;i++) if(a.d[i]!==b.d[i]) dDist++;
+  for(let i=0;i<a.lum.length;i++) mad+=Math.abs(a.lum[i]-b.lum[i]);
+  mad/=a.lum.length;
+  let blockMax=0;
+  for(let i=0;i<a.blocks.length;i++){
+    const p=a.blocks[i],q=b.blocks[i];
+    const e=(p.r-q.r)*(p.r-q.r)+(p.g-q.g)*(p.g-q.g)+(p.b-q.b)*(p.b-q.b);
+    if(e>blockMax) blockMax=e;
+  }
+  blockMax=Math.sqrt(blockMax);
+  return {aDist,dDist,mad,blockMax,colorDiff:(Math.abs(a.r-b.r)+Math.abs(a.g-b.g)+Math.abs(a.b-b.b))/3};
+}
+// Совпадение только при всех консервативных условиях сразу.
+function _hdFpSame(m){
+  return !!m && m.aDist<=_HD_FP.a && m.mad<=_HD_FP.mad
+    && m.blockMax<=_HD_FP.block && m.colorDiff<=_HD_FP.color;
+}
+// Полный выбор по исходнику магазина: {url,img,reason,kind,metrics} или {url:null,reason}.
+// Причина — для журнала/аудита и тестов; url уже готов к <img src> (проксирован при нужде).
+// iconImg — уже загруженный icon из превью (чтобы не качать его второй раз), иначе грузим по icon.
+async function _hdSourceCover(icon,coverSrc,timeoutMs=8000,iconImg=null){
+  const info=_hdSourceInfo(coverSrc);
+  if(!info) return {url:null,reason:'source-unknown'};
+  const cmpRaw=_hdSourceAt(coverSrc,info.kind==='igdb'?'t_cover_small':300);
+  const fullRaw=_hdSourceAt(coverSrc,info.kind==='igdb'?'t_1080p':1080);
+  if(!cmpRaw||!fullRaw) return {url:null,reason:'source-url'};
+  if(!icon&&!iconImg) return {url:null,reason:'no-icon'};
+  const iconPic=iconImg||await _hdLoadImage(_safeImgUrl(icon),timeoutMs);
+  if(!iconPic) return {url:null,reason:'icon-load'};
+  const cmpImg=await _hdLoadImage(_safeImgUrl(cmpRaw),timeoutMs);
+  if(!cmpImg) return {url:null,reason:'compare-load'};
+  if(!_hdAspectOk(iconPic,cmpImg)) return {url:null,reason:'aspect'};
+  const iconFp=_hdFingerprintImg(iconPic), origFp=_hdFingerprintImg(cmpImg);
+  if(!iconFp||!origFp) return {url:null,reason:'decode'};
+  if(!_hdFpInformative(iconFp)||!_hdFpInformative(origFp)) return {url:null,reason:'flat'};
+  const metrics=_hdCompareFp(iconFp,origFp);
+  if(!_hdFpSame(metrics)) return {url:null,reason:'mismatch',kind:info.kind,metrics};
+  const fullUrl=_safeImgUrl(fullRaw);
+  const fullImg=await _hdLoadImage(fullUrl,timeoutMs);
+  if(!fullImg) return {url:null,reason:'hd-load',kind:info.kind,metrics};
+  return {url:fullUrl,img:fullImg,reason:'source',kind:info.kind,metrics};
+}
+// ── Ручной выбор обложки: отдельная запись localStorage ──────
+// Владелец один раз заменил обложку игры в коллаже или сторис — этот выбор должен пережить
+// перезагрузку страницы и подхватиться в следующих коллаже, сторис и пакете. Ключ записи —
+// _gameMatchKey каталоговой игры (нормализованное название + платформа), не id (меняется при
+// замене каталога) и не индекс/слот (переставляются). У своего товара (_custom, id:null)
+// устойчивого ключа нет — его выбор остаётся в текущем слоте и сюда не пишется. Каждая игра —
+// отдельный ключ localStorage: запись/сброс одной не задевает остальные, а неудачная запись
+// не стирает прежнюю (setItem либо проходит целиком, либо бросает).
+const COVER_CHOICE_PREFIX='cc_cover_choice:';
+const COVER_CHOICE_MAX=1080; // длинная сторона data: файла при сохранении, без апскейла
+function _coverChoiceKey(g){
+  if(!g||g._custom||g.id==null) return null;
+  try{ return _gameMatchKey(g)||null; }catch(e){ return null; }
+}
+function _coverChoiceGet(g,explicitKey){
+  const key=explicitKey||_coverChoiceKey(g);
+  if(!key) return null;
+  try{
+    const raw=localStorage.getItem(COVER_CHOICE_PREFIX+key);
+    if(!raw) return null;
+    const rec=JSON.parse(raw);
+    if(!rec||typeof rec.url!=='string'||!rec.url) return null;
+    return {key,url:rec.url,ts:rec.ts||null};
+  }catch(e){ return null; } // чтение не удалось — запись не трогаем
+}
+function _coverChoiceHas(g,explicitKey){
+  const key=explicitKey||_coverChoiceKey(g);
+  if(!key) return false;
+  try{ return localStorage.getItem(COVER_CHOICE_PREFIX+key)!=null; }catch(e){ return false; }
+}
+// Сохранить выбор. HTTP(S) — ровно как URL пикера (он уже готов к <img src>). data: декодируем
+// и ужимаем в JPEG (длинная сторона ≤ COVER_CHOICE_MAX, без апскейла), иначе localStorage
+// быстро переполнится. Ошибки декодирования/кодирования и переполнение — тостом, прежняя
+// запись при этом цела. Возвращает Promise<{ok,key,url} | {ok:false,reason}>.
+function _coverChoiceSet(g,url,explicitKey){
+  const key=explicitKey||_coverChoiceKey(g);
+  if(!key) return Promise.resolve({ok:false,reason:'key'});
+  const write=v=>{
+    if(typeof v!=='string'||!v) return {ok:false,reason:'empty'};
+    try{
+      localStorage.setItem(COVER_CHOICE_PREFIX+key,JSON.stringify({url:v,ts:Date.now()}));
+      return {ok:true,key,url:v};
+    }catch(e){
+      showToast('⚠️ Не удалось сохранить выбор обложки: '+(e&&e.message||e));
+      return {ok:false,reason:'storage'};
+    }
+  };
+  if(typeof url!=='string'||!url.startsWith('data:')) return Promise.resolve(write(url));
+  return new Promise(resolve=>{
+    const fail=reason=>{ showToast('⚠️ Не удалось подготовить обложку для сохранения ('+reason+')'); resolve({ok:false,reason}); };
+    const img=new Image();
+    img.onload=()=>{
+      try{
+        const w=img.naturalWidth||img.width, h=img.naturalHeight||img.height;
+        if(!w||!h) return fail('decode');
+        const k=Math.min(1,COVER_CHOICE_MAX/Math.max(w,h));
+        const c=document.createElement('canvas');
+        c.width=Math.max(1,Math.round(w*k)); c.height=Math.max(1,Math.round(h*k));
+        const ctx=c.getContext('2d');
+        if(!ctx) return fail('canvas');
+        ctx.drawImage(img,0,0,c.width,c.height);
+        let out;
+        try{ out=c.toDataURL('image/jpeg',0.85); }catch(e){ return fail('encode'); }
+        resolve(write(out));
+      }catch(e){ fail('encode'); }
+    };
+    img.onerror=()=>fail('decode');
+    img.src=url;
+  });
+}
+function _coverChoiceClear(g,explicitKey){
+  const key=explicitKey||_coverChoiceKey(g);
+  if(!key) return false;
+  try{ localStorage.removeItem(COVER_CHOICE_PREFIX+key); return true; }
+  catch(e){ showToast('⚠️ Не удалось сбросить выбор обложки: '+(e&&e.message||e)); return false; }
+}
+// ── Общий автоподбор обложки ────────────────────────────────
+// Единый асинхронный выбор для коллажа, сторис, пакета и аудита каталога. Порядок веток:
+//   0) сохранённый ручной выбор игры (_coverChoiceGet, Ч4) — выше всего автоподбора, но ниже
+//      замены в текущем открытом слоте (_replaced ещё не успела сохраниться);
+//   1) свой товар (_custom) или слот, заменённый руками в открытом окне (_replaced), —
+//      автоапгрейд не трогает: возвращаем текущую/лёгкую картинку;
+//   2) есть _coverSrc — HD того же источника (IGDB t_1080p / PS Store w=1080) только после
+//      совпадения отпечатка с icon и успешной загрузки. Не совпало / сомнение / чужой хост /
+//      битый адрес / ошибка загрузки — тихо остаётся icon (featuredImg — только если icon нет);
+//   3) _coverSrc нет — прежний поиск IGDB (_hdQueries по _displayTitle) с проверками издания
+//      и Double Pack N-77, включёнными явно (для старых вызовов они по-прежнему выключены).
+// Результат: {url, img, reason, source, base, title, kind, metrics, tries, coverSrc}.
+// url готов к <img src>; img — уже загруженный Image, если он есть (HD), иначе null.
+// iconImg — icon, который превью уже загрузило (коллаж: loadImgEl, сторис: _stLoadImgs),
+// поэтому второй раз его не качаем. opts переопределяет поля записи каталога и поведение:
+// icon/featuredImg/coverSrc/custom/replaced/title/displayTitle/currentUrl/iconImg/timeoutMs/
+// matchKey (устойчивый ключ игры, если её записи нет под рукой) / saved (false — не читать
+// ручной выбор, нужно аудиту каталога) /
+// stage (этап _imgFail для диагностики) и search (retry-обработчик аудита: q → ответ IGDB).
+async function _hdPickCover(g, opts){
+  const o=opts||{};
+  const pick=(k,def)=>o[k]!==undefined?o[k]:def;
+  const icon=pick('icon',(g&&g.icon)||'');
+  const featured=pick('featuredImg',(g&&g.featuredImg)||'');
+  const coverSrc=pick('coverSrc',(g&&g._coverSrc)||'');
+  const custom=!!pick('custom',!!(g&&g._custom));
+  const replaced=!!pick('replaced',!!(g&&g._replaced));
+  const title=pick('title',(g&&g.title)||'');
+  const displayTitle=pick('displayTitle',_displayTitle(title));
+  const currentUrl=pick('currentUrl',null);
+  const timeoutMs=pick('timeoutMs',8000);
+  const stage=pick('stage','hd_pick');
+  // Прежний запасной порядок снапшота: icon, затем featuredImg. Ручную замену слота
+  // (_replaced) возвращаем как есть — это и есть выбранная человеком картинка.
+  const baseRaw=icon||featured||null;
+  const baseUrl=currentUrl?String(currentUrl):(_safeImgUrl(_igdbOriginal(baseRaw))||null);
+  const base={url:baseUrl,img:null,reason:'icon',source:'icon',base:baseUrl,title:displayTitle,coverSrc:coverSrc||null};
+  if(custom) return Object.assign({},base,{reason:'custom',source:'custom'});
+  if(replaced) return Object.assign({},base,{reason:'replaced',source:'replaced'});
+  // Сохранённый ручной выбор этой игры (Ч4). Свой товар сюда не попадает (нет ключа).
+  // Если картинка не грузится (сеть/VPN/удалённый файл) — запись не стираем молча: тост с
+  // названием, на этот запуск идём обычным автоподбором, к записи вернёмся позже/после сброса.
+  let savedFailed=false;
+  const useSaved=pick('saved',true)!==false;
+  const matchKey=pick('matchKey',_coverChoiceKey(g||{}));
+  const saved=useSaved?_coverChoiceGet(null,matchKey):null;
+  if(saved){
+    const savedImg=await _hdLoadImage(saved.url,timeoutMs);
+    if(savedImg){
+      jEvent('hd_ok',{title:displayTitle,source:'saved'});
+      return {url:saved.url,img:savedImg,reason:'saved',source:'saved',base:baseUrl,
+        title:displayTitle,coverSrc:coverSrc||null,kind:null,metrics:null,tries:[],savedKey:saved.key};
+    }
+    savedFailed=true;
+    showToast('⚠️ Сохранённая обложка «'+displayTitle+'» не загрузилась — беру автоподбор');
+    jEvent('hd_miss',{title:displayTitle,source:'saved',reason:'load'});
+    _imgFail(stage,saved.url,{title:displayTitle,hd:true,reason:'saved-load'});
+  }
+  const finish=res=>{ if(savedFailed) res.savedFailed=true; return res; };
+  if(coverSrc){
+    let res=null;
+    try{ res=await _hdSourceCover(icon,coverSrc,timeoutMs,pick('iconImg',null)); }
+    catch(e){ res={url:null,reason:'error'}; }
+    if(res&&res.url){
+      jEvent('hd_ok',{title:displayTitle,source:'coverSrc',kind:res.kind||null});
+      return finish({url:res.url,img:res.img||null,reason:res.reason||'source',source:'source',base:baseUrl,
+        title:displayTitle,coverSrc,kind:res.kind||null,metrics:res.metrics||null,tries:[]});
+    }
+    const reason=(res&&res.reason)||'source-miss';
+    jEvent('hd_miss',{title:displayTitle,source:'coverSrc',reason,kind:(res&&res.kind)||null});
+    // Диагностика загрузки — в существующем _imgFail; data: он сам сокращает, содержимое не пишет.
+    if(reason==='icon-load'||reason==='compare-load'||reason==='hd-load'||reason==='error'){
+      _imgFail(stage,coverSrc||icon,{title:displayTitle,hd:true,reason});
+    }
+    return finish(Object.assign({},base,{reason,source:'icon',kind:(res&&res.kind)||null,
+      metrics:(res&&res.metrics)||null,coverSrc}));
+  }
+  if(!displayTitle) return finish(Object.assign({},base,{reason:'no-title',source:'icon',tries:[]}));
+  // Ветка игры без исходника магазина: IGDB-поиск с всегда включёнными проверками
+  // издания и Double Pack; аудит может подставить свой retry-обработчик search,
+  // алгоритм выбора остаётся один и тот же.
+  const found=await _hdCoverSearch(displayTitle,{search:pick('search',null)});
+  const tries=found.tries||[];
+  if(!found.url) return finish(Object.assign({},base,{reason:'search-miss',source:'icon',tries}));
+  // HD из поиска меняем только после успешной загрузки: не доехал — остаётся icon.
+  const hdImg=await _hdLoadImage(found.url,timeoutMs);
+  if(!hdImg){
+    _imgFail(stage,found.url,{title:displayTitle,hd:true});
+    jEvent('hd_miss',{title:displayTitle,source:'search',reason:'hd-load'});
+    return finish(Object.assign({},base,{reason:'hd-load',source:'icon',tries}));
+  }
+  return finish({url:found.url,img:hdImg,reason:'search',source:'search',base:baseUrl,
+    title:displayTitle,coverSrc:null,kind:null,metrics:null,tries});
+}
+// ── Привязка асинхронного HD к исходному слоту ─────────────
+// Слоты коллажа и сторис переносят _uid/_ver. _uid переезжает вместе с игрой через
+// swapSlots/reorder (shallow copy сохраняет поле), _ver растёт при ручной замене, очистке и
+// закрытии: поздний ответ автоподбора не имеет права вернуть старую картинку в уже
+// изменённый слот. Ищем слот по _uid, а не по индексу: индексы меняются перестановкой.
+let _covUidSeq=0;
+function _covInitSlot(slot){
+  if(!slot) return slot;
+  slot._uid=++_covUidSeq;
+  slot._ver=slot._ver||0;
+  if(!slot._iconReady) slot._iconReady=new Promise(res=>{slot._iconDone=res;});
+  return slot;
+}
+function _covAwaitIcon(slot){
+  return slot&&slot._iconReady?slot._iconReady:Promise.resolve();
+}
+function _covIconDone(slot){
+  if(!slot) return;
+  const done=slot._iconDone;
+  slot._iconDone=null;
+  if(done) done();
+}
+function _covBump(slot){
+  if(!slot) return 0;
+  slot._ver=(slot._ver||0)+1;
+  return slot._ver;
+}
+function _covFind(list,slot){
+  if(!slot||slot._uid==null||!Array.isArray(list)) return -1;
+  return list.findIndex(x=>x&&x._uid===slot._uid);
+}
+// Слот всё ещё тот же (по _uid) и не менялся с момента ver. Возвращает его текущую копию.
+function _covStill(list,slot,ver){
+  const i=_covFind(list,slot);
+  if(i<0) return null;
+  const cur=list[i];
+  return (cur._ver||0)===(ver||0)?cur:null;
+}
+// Исходные данные обложки каталога для слотов. Название — исходное (до _displayTitle),
+// ключ — устойчивый _gameMatchKey: и то и другое не зависит от индекса и подписи в кадре.
+function _coverMeta(g){
+  g=g||{};
+  return {icon:g.icon||'',featured:g.featuredImg||'',coverSrc:g._coverSrc||'',
+    title:g.title||'',matchKey:_coverChoiceKey(g),platform:g._platform||'',key:g.key||''};
 }
 let collageCovers=[];
 let _previewCells=[];
@@ -2143,13 +2527,17 @@ function openCollage(){
   jChainNew('collage');
   jEvent('used',Object.assign({feature:'openCollage',mode:_collageMode,layout:_collageLayout,bgStyle:_collageBgStyle,logoShape:_logoShape,dropped:all.length-sel.length},jSelSnapshot(sel)));
   _preloadCollageLogo();
-  collageCovers=sel.map(g=>({title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount,img:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null)),imgEl:null,transform:null,custom:!!g._custom}));
+  collageCovers=sel.map(g=>_covInitSlot({title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount,img:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null)),imgEl:null,transform:null,custom:!!g._custom,_cover:_coverMeta(g)}));
   _updateLayoutRadios(collageCovers.length);
   let loaded=0;
-  collageCovers.forEach((c,i)=>{if(c.img){loadImgEl(i,c.img,()=>{loaded++;renderCollageSlots();if(loaded===collageCovers.filter(x=>x.img).length)previewCollage();});}});
-  // Фоновый апгрейд до HD: подменяем на крупную обложку, если IGDB её нашёл и слот не тронут вручную
-  // Адрес слота меняем на HD только когда HD загрузился: не доехал — остаётся лёгкая обложка, а не пустой слот
-  collageCovers.forEach((c,i)=>{if(c.custom)return;const orig=c.img;_hdCoverUrl(c.title).then(hd=>{if(!hd)return;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{const hit=collageCovers.filter(x=>x.img===orig&&x.title===c.title);if(!hit.length)return;hit.forEach(x=>{x.img=hd;x.imgEl=img;});renderCollageSlots();previewCollage();};img.onerror=()=>_imgFail('collage_preview',hd,{slot:i,title:c.title,hd:true});img.src=hd;});});
+  const withImg=collageCovers.filter(x=>x.img).length;
+  collageCovers.forEach((c,i)=>{
+    if(!c.img){_covIconDone(c);return;}
+    loadImgEl(i,c.img,()=>{loaded++;_covIconDone(c);renderCollageSlots();if(loaded===withImg)previewCollage();});
+  });
+  // Фоновый апгрейд до HD единым автоподбором Ч3–Ч4 (сохранённый выбор → исходник магазина →
+  // IGDB-поиск только без _coverSrc). Адрес слота меняем лишь после успешной загрузки.
+  collageCovers.forEach(c=>{_collageUpgradeSlot(c);});
   renderCollageSlots();resetCanvas();_selSlot=-1;
   document.getElementById('coll-mode-covers').style.background=_collageMode==='covers'?'var(--blue)':'transparent';
   document.getElementById('coll-mode-cards').style.background=_collageMode==='cards'?'var(--blue)':'transparent';
@@ -2165,6 +2553,29 @@ function openCollage(){
   const bcEl=document.getElementById('cc-bg-color');if(bcEl)bcEl.value=_bgColor;
   _collSyncFrameCtl();
   document.fonts.ready.then(()=>{if(document.getElementById('coll-modal').classList.contains('open'))redrawPreview();});
+}
+// Фоновый апгрейд одного слота коллажа. Замыкаемся на слот (_uid), а не на индекс: перестановка
+// слотов не должна отдать ответ чужой игре. Ручная замена/очистка за это время поднимает _ver.
+async function _collageUpgradeSlot(slot){
+  if(!slot||slot.custom||slot._hdDone) return;
+  slot._hdDone=true;
+  const ver=slot._ver||0;
+  try{ await _covAwaitIcon(slot); }catch(e){}
+  const ready=_covStill(collageCovers,slot,ver);
+  if(!ready) return;
+  const meta=ready._cover||{};
+  let res=null;
+  try{
+    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+      title:meta.title,displayTitle:ready.title,custom:!!ready.custom,replaced:!!ready._replaced,
+      currentUrl:ready.img,iconImg:ready.imgEl||null,matchKey:meta.matchKey,stage:'collage_preview'});
+  }catch(e){ jError('collage_hd',e.message,{title:ready.title}); return; }
+  const cur=_covStill(collageCovers,slot,ver);
+  if(!cur||cur._replaced) return;
+  if(res&&res.img&&res.url&&res.url!==cur.img){
+    cur.img=res.url; cur.imgEl=res.img;
+    renderCollageSlots(); previewCollage();
+  }
 }
 function renderCollageSlots(){
   document.getElementById('coll-covers').innerHTML=collageCovers.map((c,i)=>`<div style="display:flex;flex-direction:column;gap:4px"><div style="position:relative;aspect-ratio:3/4"><canvas id="sc-${i}" style="display:block;width:100%;height:100%;border-radius:7px;border:2px solid ${c.imgEl?(_selSlot===i?'var(--accent)':'var(--blue)'):'var(--border)'};cursor:${c.imgEl?'grab':'pointer'};background:#0e0e1c"></canvas>${!c.imgEl?`<div onclick="collagePickImg(${i})" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;pointer-events:all"><div style="font-size:20px;margin-bottom:2px">📂</div><div style="font-size:8px;color:var(--muted)">Загрузить</div></div>`:`<div onclick="clearCover(${i})" style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,.7);border-radius:50%;width:18px;height:18px;display:flex;align-items:center;justify-content:center;font-size:10px;cursor:pointer;z-index:3">✕</div>`}</div><div style="font-size:8px;color:var(--muted);text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">${esc(c.title.length>14?c.title.slice(0,12)+'…':c.title)}</div><button onclick="collagePickImg(${i})" style="display:block;width:100%;text-align:center;font-size:9px;color:var(--blue);background:rgba(0,112,209,.1);border:1px solid rgba(0,112,209,.2);border-radius:3px;padding:3px;cursor:pointer">${c.imgEl?'🔄 Сменить':'🖼 Загрузить'}</button></div>`).join('');
@@ -2228,12 +2639,12 @@ function drawSlot(i){const canvas=document.getElementById(`sc-${i}`);if(!canvas)
 function zoomSlot(i,d){initT(i);collageCovers[i].transform.scale=Math.max(.2,Math.min(5,collageCovers[i].transform.scale+d));drawSlot(i);redrawPreview();
   // Схлопнуто: колесо мыши и pinch шлют это десятками раз за жест.
   jAgg('slotzoom'+i,'slot_transform',{slot:i,what:'zoom',title:collageCovers[i]?.title},undefined,+collageCovers[i].transform.scale.toFixed(2),1200);}
-function clearCover(i){jEvent('used',{feature:'clearCover',slot:i,title:collageCovers[i]?.title});collageCovers[i].img=null;collageCovers[i].imgEl=null;collageCovers[i].transform=null;if(_selSlot===i){_selSlot=-1;}_updateSlotBar();renderCollageSlots();resetCanvas();}
-function handleCDrop(i,e){const f=e.dataTransfer?.files?.[0];if(!f||!f.type.startsWith('image/')) return;const r=new FileReader();r.onload=ev=>{collageCovers[i].img=ev.target.result;collageCovers[i].transform={ox:0,oy:0,scale:1};loadImgEl(i,ev.target.result,()=>{renderCollageSlots();previewCollage();});};r.readAsDataURL(f);}
-// Картинка достаётся слотам, которые ждут именно её (x.img===src), а не слоту i: пока она грузилась,
-// слот могли сменить в пикере (поздняя не перетрёт выбранную) или переставить местами (swapSlots
-// пересобирает объекты). cb зовём всегда — на нём держится счётчик загрузок openCollage.
-function loadImgEl(i,src,cb){const img=new Image();if(!src.startsWith('data:'))img.crossOrigin='anonymous';const put=el=>{const hit=collageCovers.filter(x=>x.img===src);hit.forEach(x=>x.imgEl=el);return hit;};img.onload=()=>{put(img);if(cb)cb();};img.onerror=()=>{const hit=put(null);if(hit.length)_imgFail('collage_preview',src,{slot:i,title:hit[0].title});if(cb)cb();};img.src=src;}
+function clearCover(i){jEvent('used',{feature:'clearCover',slot:i,title:collageCovers[i]?.title});const slot=collageCovers[i];if(slot)_covBump(slot);collageCovers[i].img=null;collageCovers[i].imgEl=null;collageCovers[i].transform=null;if(_selSlot===i){_selSlot=-1;}_updateSlotBar();renderCollageSlots();resetCanvas();}
+function handleCDrop(i,e){const f=e.dataTransfer?.files?.[0];if(!f||!f.type.startsWith('image/')) return;const slot=collageCovers[i];if(!slot) return;const ver=slot._ver||0;const r=new FileReader();r.onload=ev=>{const cur=_covStill(collageCovers,slot,ver);if(!cur) return;_covBump(cur);const at=_covFind(collageCovers,cur);cur.img=ev.target.result;cur.transform={ox:0,oy:0,scale:1};loadImgEl(at>=0?at:i,ev.target.result,()=>{renderCollageSlots();previewCollage();});};r.readAsDataURL(f);}
+// Картинка достаётся тому же слоту (_uid) и только пока он не менялся (_ver): пока она грузилась,
+// слот могли сменить в пикере, очистить или переставить (swapSlots копирует _uid в новый объект).
+// cb зовём всегда — на нём держится счётчик загрузок openCollage.
+function loadImgEl(i,src,cb){const slot=collageCovers[i];const ver=slot?slot._ver||0:0;const img=new Image();if(!src.startsWith('data:'))img.crossOrigin='anonymous';const cur=()=>slot?_covStill(collageCovers,slot,ver):(collageCovers[i]&&collageCovers[i].img===src?collageCovers[i]:null);img.onload=()=>{const s=cur();if(s)s.imgEl=img;if(cb)cb();};img.onerror=()=>{const s=cur();if(s){s.imgEl=null;_imgFail('collage_preview',src,{slot:i,title:s.title});}if(cb)cb();};img.src=src;}
 function getLayout(){return document.querySelector('input[name="layout"]:checked')?.value||'2-3';}
 function _updateLayoutRadios(n){
   const row=document.getElementById('coll-layout-row');if(!row) return;
@@ -2768,6 +3179,16 @@ function _stRelinkSlots(){
       if(!g&&c.length>1){ if(open&&!s._dupWarned){ s._dupWarned=true; dupes.push(s.title); } return; }
     }
     if(!g) return; // игры больше нет в каталоге — остаётся прежний адрес: магазин найдёт по t/p или покажет поиск
+    // Данные обложки для следующего явного автоподбора — из уже сопоставленной записи магазина.
+    // Картинку в открытом слоте не трогаем, но латентный апгрейд (reorder/перенос из 4–5) возьмёт
+    // свежие icon/_coverSrc, а не устаревшие из момента открытия.
+    if(!s._replaced){
+      const meta=_coverMeta(g), old=s._cover||{};
+      if(old.icon!==meta.icon||old.featured!==meta.featured||old.coverSrc!==meta.coverSrc||
+         old.title!==meta.title||old.platform!==meta.platform||old.key!==meta.key){
+        s._cover=meta; s._hdDone=false;
+      }
+    }
     s._dupWarned=false;
     const oldUrl=s._gameUrl, oldP=s.priceRUB, oldD=s.discount||0;
     if(g.priceRUB){ s.priceRUB=g.priceRUB; s.discount=g.discount||0; } // цена в кадре — из того же каталога, что и ссылка
@@ -3924,7 +4345,7 @@ function openStory(){
   if(!all.length){showToast('Выбери хотя бы 1 игру');return;}
   if(all.length>5)showToast('Для сторис доступны первые 5 игр (в кадре одновременно до 3)');
   const sel=all.slice(0,5);
-  _stG=sel.map(g=>({id:g.id,_gameUrl:_stGameUrl(g),_mk:g.id!=null?_gameMatchKey(g):null,title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom}));
+  _stG=sel.map(g=>_covInitSlot({id:g.id,_gameUrl:_stGameUrl(g),_mk:g.id!=null?_gameMatchKey(g):null,title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom,_cover:_coverMeta(g)}));
   _stGameCount=1;_stEls=[];_stSel=-1;_stUndoStack=[];_stRedoStack=[];_stShortDescs={};_stCapText='';_stDescGame=0;
   _stShortDescsAI={};_stCapBot='';_jTplSwitches=0;
   jChainNew('story');
@@ -3952,12 +4373,35 @@ function openStory(){
 }
 function closeStory(){
   _jAggFlushAll();
+  // Закрыли окно — отменяем ещё летящие HD-ответы: слоты остаются в _stG, но новый человек
+  // мог открыть сторис заново, и поздняя картинка не должна вернуться в чужую сессию.
+  _stG.forEach(g=>_covBump(g));
   if(_jChainKind==='story'&&!_jExported)jEvent('rejected',Object.assign({kind:'story',reason:'closed',decisionMin:_jMinutes()},_jStoryState()));
   jFlush();
   document.getElementById('story-modal').classList.remove('open');}
-// Фоновый HD-апгрейд одного слота (один IGDB-запрос на игру, guard от повтора). Замыкаемся на объект g, а не на индекс — переживает reorder.
-// imgUrl меняем на HD только после загрузки: не доехал — в слоте остаётся лёгкая обложка, а не пустота.
-function _stUpgradeSlotHD(i){const g=_stG[i];if(!g||g._hdDone||g.custom)return;g._hdDone=true;const orig=g.imgUrl;_hdCoverUrl(g.title).then(hd=>{if(!hd||g.imgUrl!==orig)return;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{if(g.imgUrl!==orig)return;g.imgUrl=hd;g.imgEl=img;_stRedrawCurrent();};img.onerror=()=>_imgFail('story_preview',hd,{title:g.title,hd:true});img.src=hd;});}
+// Фоновый HD-апгрейд одного слота. Замыкаемся на объект g и его _uid, а не на индекс: reorder
+// переставляет сами объекты, поэтому ответ вернётся к той же игре. _ver слот поднимает при
+// ручной замене/сбросе/переоткрытии — поздний ответ не перетрёт более новую картинку.
+// imgUrl меняем на HD только после загрузки: не доехал — в слоте остаётся лёгкая обложка.
+async function _stUpgradeSlotHD(i){
+  const g=_stG[i];if(!g||g._hdDone||g.custom)return;
+  g._hdDone=true;
+  const ver=g._ver||0;
+  try{ await _covAwaitIcon(g); }catch(e){}
+  if(_stG.indexOf(g)<0) return;
+  const meta=g._cover||{};
+  let res=null;
+  try{
+    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+      title:meta.title||g.title,displayTitle:g.title,custom:!!g.custom,replaced:!!g._replaced,
+      currentUrl:g.imgUrl,iconImg:g.imgEl||null,matchKey:meta.matchKey,stage:'story_preview'});
+  }catch(e){ jError('story_hd',e.message,{title:g.title}); return; }
+  if(_stG.indexOf(g)<0||(g._ver||0)!==ver) return;
+  if(g._replaced) return;
+  if(res&&res.img&&res.url&&res.url!==g.imgUrl){
+    g.imgUrl=res.url; g.imgEl=res.img; _stBuildGameList(); _stRedrawCurrent();
+  }
+}
 
 // ── IMAGE PICKER (story cover swap + коллаж) ───────────────────────────
 let _pickerSlot=-1;
@@ -3967,10 +4411,13 @@ let _pickerUrls={store:[],igdb:[],ps:[]};
 let _pickerSource='';   // откуда взята обложка: store/igdb/ps/file — для журнала
 function _pickerPick(tab,i){const u=(_pickerUrls[tab]||[])[i];if(u==null)return;_pickerSource=tab;_pickerApply(u);}
 let _pickerTitle='';
+let _pickerSlotObj=null; // слот на момент открытия: перестановка не должна сменить игру
 function _openPicker(target,i,title){
   _pickerTarget=target;
   _pickerSlot=i;
   _pickerTitle=title||'';
+  const list=target==='story'?_stG:collageCovers;
+  _pickerSlotObj=list[i]||null;
   document.getElementById('cc-picker-title').textContent='Обложка: '+(title||'').slice(0,28);
   const psQ=document.getElementById('cc-ps-q');if(psQ)psQ.value=_pickerTitle;
   const igdbQ=document.getElementById('cc-igdb-q');if(igdbQ)igdbQ.value=_pickerTitle;
@@ -3978,6 +4425,7 @@ function _openPicker(target,i,title){
   document.getElementById('cc-igdb-results').innerHTML='';
   const el=document.getElementById('cc-img-picker');
   el.style.display='flex';
+  _pickerSyncReset();
   _pickerTab('store');
 }
 function _stPickImg(i){_openPicker('story',i,_stG[i]?.title);}
@@ -3994,29 +4442,152 @@ function _pickerTab(tab){
   if(tab==='store') _pickerRenderStore('');
   if(tab==='ps'){const ti=document.getElementById('cc-ps-token');if(ti)ti.value=localStorage.getItem('cc_admin_token')||'';}
 }
-function _pickerApply(url){
+// ── Постоянный ручной выбор из пикера (Ч6) ──────────────────
+// Пикер (магазин/IGDB/PS Store/файл) не только меняет картинку в текущем слоте, но и
+// запоминает выбор в localStorage по устойчивому ключу игры (_coverChoiceSet, Ч4).
+// Запись привязана к версии выбора слота и к «поколению» ключа: две быстрые замены не
+// оставляют в хранилище первую, а сброс во время незавершённого JPEG-кодирования отменяет
+// устаревшую запись. Перетаскивание прямо на холст остаётся локальным (FORK-1).
+const _coverChoiceGen=new Map();
+const _coverChoiceWrites=new Map();
+function _coverChoiceGenOf(key){ return _coverChoiceGen.get(key)||0; }
+function _coverChoiceBumpGen(key){ const n=_coverChoiceGenOf(key)+1; _coverChoiceGen.set(key,n); return n; }
+// Сохранить выбор слота после успешной загрузки картинки. Если за время чтения/кодирования
+// слот заменили (выросла _ver) или запись сбросили (выросло поколение) — ничего не пишем.
+function _coverChoiceSaveFromSlot(target,slotObj,ver,url,matchKey){
+  const key=matchKey||null;
+  if(!key) return Promise.resolve({ok:false,reason:'key'});
+  const list=target==='story'?_stG:collageCovers;
+  const gen=_coverChoiceGenOf(key);
+  const prev=_coverChoiceWrites.get(key)||Promise.resolve();
+  const task=prev.catch(()=>{}).then(()=>{
+    if(_coverChoiceGenOf(key)!==gen) return {ok:false,reason:'stale'};
+    if(!_covStill(list,slotObj,ver)) return {ok:false,reason:'stale'};
+    return _coverChoiceSet(null,url,key).then(res=>{
+      // Сброс случился, пока data: кодировалось, — устаревшую запись убираем.
+      if(_coverChoiceGenOf(key)!==gen){
+        try{ localStorage.removeItem(COVER_CHOICE_PREFIX+key); }catch(e){}
+        return {ok:false,reason:'stale'};
+      }
+      return res;
+    });
+  });
+  _coverChoiceWrites.set(key,task);
+  task.then(()=>{},()=>{}).then(()=>{ if(_coverChoiceWrites.get(key)===task) _coverChoiceWrites.delete(key); });
+  return task;
+}
+// Слот, для которого открыт пикер сейчас. _pickerSlotObj переживает перестановку (ищем по
+// _uid), но если его уже нет в списке — откатываемся к индексу открытия.
+function _pickerSlotNow(){
+  const list=_pickerTarget==='story'?_stG:collageCovers;
+  if(_pickerSlotObj){
+    const i=_covFind(list,_pickerSlotObj);
+    if(i>=0) return {list,slot:list[i],index:i};
+  }
+  return {list,slot:list[_pickerSlot]||null,index:_pickerSlot};
+}
+function _pickerChoiceKey(){
+  const {slot}=_pickerSlotNow();
+  const meta=(slot&&slot._cover)||{};
+  return meta.matchKey||null;
+}
+function _pickerSyncReset(){
+  const btn=document.getElementById('cc-picker-reset');
+  if(!btn) return;
+  const key=_pickerChoiceKey();
+  btn.style.display=(key&&_coverChoiceHas(null,key))?'inline-block':'none';
+}
+// «↺ Вернуть автоподбор»: удаляем запись только этой игры, снимаем защиту ручной замены и
+// заново запускаем автоподбор текущего слота. Крестик очистки слота запись не трогает.
+function _pickerResetChoice(){
+  const key=_pickerChoiceKey();
+  if(!key) return;
+  const target=_pickerTarget;
+  const {slot}=_pickerSlotNow();
+  _coverChoiceBumpGen(key); // отменяем незавершённые сохранения этой игры
+  if(!_coverChoiceClear(null,key)) return; // тост уже показан
+  _pickerSyncReset();
+  if(slot) _coverRestoreAuto(target,slot);
+}
+// Вернуть слоту лёгкую обложку и перезапустить фоновый HD-апгрейд без ручной защиты.
+function _coverRestoreAuto(target,slot){
+  if(!slot) return;
+  const meta=slot._cover||{};
+  const baseUrl=_safeImgUrl(_igdbOriginal(meta.icon||meta.featured||null))||null;
+  if(target==='story'){
+    _covBump(slot);
+    slot._replaced=false;
+    slot._hdDone=false;
+    slot.imgUrl=baseUrl;
+    slot.imgEl=null;
+    _stBuildGameList();
+    _stLoadImgs();
+    const idx=_stG.indexOf(slot);
+    if(idx>=0) _stUpgradeSlotHD(idx);
+    return;
+  }
+  const idx=_covFind(collageCovers,slot);
+  _covBump(slot);
+  slot._replaced=false;
+  slot._hdDone=false;
+  slot.img=baseUrl;
+  slot.imgEl=null;
+  slot.transform={ox:0,oy:0,scale:1};
+  // HD-апгрейд запускаем после лёгкой картинки: иначе её поздний onload мог бы подменить
+  // уже загруженный HD в imgEl (loadImgEl не сверяет src, только версию слота).
+  if(idx>=0&&baseUrl){
+    loadImgEl(idx,baseUrl,()=>{renderCollageSlots();previewCollage();_collageUpgradeSlot(slot);});
+  } else {
+    _collageUpgradeSlot(slot);
+  }
+  renderCollageSlots();previewCollage();
+}
+function _pickerApply(url,anchor){
   if(_pickerSlot<0) return;
+  const target=anchor?anchor.target:_pickerTarget;
+  const list=target==='story'?_stG:collageCovers;
+  const slotObj=anchor?anchor.slotObj:list[_pickerSlot];
+  // Файл могли выбрать для слота, который за время чтения переставили/сменили. Пишем только
+  // в исходную игру (по _uid) и только если её не тронули новее (тем же _ver).
+  if(anchor&&slotObj&&slotObj._uid!=null&&!_covStill(list,slotObj,anchor.ver)) return;
+  const slotIndex=_covFind(list,slotObj);
   // Замена обложки руками — прямой сигнал, что автоподбор (снапшот + IGDB HD)
   // не сработал: видно, у каких игр и через какую вкладку человек её ищет.
-  jEvent('cover_replace',{target:_pickerTarget,slot:_pickerSlot,title:_pickerTitle||null,
+  // Содержимое файла (data:) не пишем — только признак isData.
+  jEvent('cover_replace',{target,slot:slotIndex>=0?slotIndex:_pickerSlot,title:(anchor&&anchor.title)||_pickerTitle||null,
     source:_pickerSource||'unknown',isData:String(url||'').startsWith('data:')});
-  if(_pickerTarget==='collage'){
-    if(!collageCovers[_pickerSlot]) return;
-    collageCovers[_pickerSlot]._replaced=true;
-    collageCovers[_pickerSlot].img=url;
-    collageCovers[_pickerSlot].transform={ox:0,oy:0,scale:1};
-    loadImgEl(_pickerSlot,url,()=>{renderCollageSlots();previewCollage();});
+  const matchKey=(slotObj&&slotObj._cover&&slotObj._cover.matchKey)||null;
+  if(target==='collage'){
+    const i=_covFind(collageCovers,slotObj);
+    const slot=i>=0?collageCovers[i]:collageCovers[_pickerSlot];
+    if(!slot) return;
+    const ver=_covBump(slot);
+    slot._replaced=true;
+    slot.img=url;
+    slot.transform={ox:0,oy:0,scale:1};
+    loadImgEl(i>=0?i:collageCovers.indexOf(slot),url,()=>{
+      renderCollageSlots();previewCollage();
+      // Сохраняем только после успешной загрузки и если слот не заменили новее.
+      if(slot.imgEl&&_covStill(collageCovers,slot,ver)){
+        _coverChoiceSaveFromSlot('collage',slot,ver,url,matchKey).then(()=>_pickerSyncReset());
+      }
+    });
     _closePicker();
     return;
   }
   // Слот берём сейчас, а не в onload: пока картинка грузится, пикер могут открыть для другого слота
-  const g=_stG[_pickerSlot];
+  const g=slotObj;
   if(!g) return;
+  const ver=_covBump(g);
   g._replaced=true;
   g.imgUrl=url;
   const img=new Image();img.crossOrigin='anonymous';
-  img.onload=()=>{if(g.imgUrl!==url)return;g.imgEl=img;_stBuildGameList();_stRedrawCurrent();};
-  img.onerror=()=>{if(g.imgUrl!==url)return;g.imgEl=null;_stBuildGameList();_stRedrawCurrent();};
+  img.onload=()=>{
+    if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;
+    g.imgEl=img;_stBuildGameList();_stRedrawCurrent();
+    _coverChoiceSaveFromSlot('story',g,ver,url,matchKey).then(()=>_pickerSyncReset());
+  };
+  img.onerror=()=>{if(g.imgUrl!==url||g._ver!==ver||_stG.indexOf(g)<0)return;g.imgEl=null;_stBuildGameList();_stRedrawCurrent();};
   img.src=url;
   _closePicker();
 }
@@ -4034,8 +4605,14 @@ function _pickerRenderStore(q){
 function _pickerFilterStore(q){_pickerRenderStore(q);}
 function _pickerFromFile(inp){
   const f=inp.files[0];if(!f) return;
+  // Привязываем чтение файла к тому слоту, для которого пикер открыт сейчас: пока файл
+  // читается, слот могли переставить или заменить. После чтения пишем только в ту же игру.
+  const target=_pickerTarget, slot=_pickerSlot, title=_pickerTitle;
+  const list=target==='story'?_stG:collageCovers;
+  const slotObj=list[slot];
+  const anchor=slotObj?{target,slotObj,ver:slotObj._ver||0,title}:null;
   const r=new FileReader();
-  r.onload=ev=>{_pickerSource='file';_pickerApply(ev.target.result);};
+  r.onload=ev=>{_pickerSource='file';_pickerApply(ev.target.result,anchor);};
   r.readAsDataURL(f);
 }
 async function _pickerPsSearch(){
@@ -4080,7 +4657,7 @@ async function _pickerIgdbSearch(){
 function _stInitCanvas(){_stCanvas.width=720;_stCanvas.height=1280;}
 // Каждая загрузка обложки сторис пишет imgEl, только если слот всё ещё ждёт именно её (g.imgUrl===url):
 // пока грузилась исходная или HD, человек мог выбрать в пикере другую — поздняя её не перетирает.
-function _stLoadImgs(){_stG.forEach(g=>{if(!g.imgUrl) return;const url=g.imgUrl;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{if(g.imgUrl!==url)return;g.imgEl=img;_stRedrawCurrent();};img.onerror=()=>{if(g.imgUrl!==url)return;g.imgEl=null;_imgFail('story_preview',url,{title:g.title});_stRedrawCurrent();};img.src=url;});_stRedrawCurrent();}
+function _stLoadImgs(){_stG.forEach(g=>{if(!g.imgUrl){_covIconDone(g);return;}const url=g.imgUrl;const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{_covIconDone(g);if(g.imgUrl!==url)return;g.imgEl=img;_stRedrawCurrent();};img.onerror=()=>{_covIconDone(g);if(g.imgUrl!==url)return;g.imgEl=null;_imgFail('story_preview',url,{title:g.title});_stRedrawCurrent();};img.src=url;});_stRedrawCurrent();}
 function _stRedrawCurrent(){if(_stMode==='templates')_stRenderTemplate();else _stRender();}
 function _stRender(){
   if(!_stCtx) return;const ctx=_stCtx;const cw=_stCanvas.width,ch=_stCanvas.height;
@@ -4518,14 +5095,25 @@ async function downloadStoryBatch(){
   try{
   await document.fonts.ready;
   for(const g of list){
-    const entry={id:g.id,_gameUrl:_stGameUrl(g),title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom};
-    // CC-2: как в интерактивном openStory — тянем HD-обложку из IGDB, icon (440px) остаётся фолбэком.
-    // Для своих товаров (custom) IGDB не дёргаем — там только игры, прилетит чужая обложка.
+    const entry={id:g.id,_gameUrl:_stGameUrl(g),_mk:g.id!=null?_gameMatchKey(g):null,title:_displayTitle(g.title),plat:_platTag(g),priceRUB:g.priceRUB,discount:g.discount||0,description:g.description||'',imgUrl:_safeImgUrl(_igdbOriginal(g.icon||g.featuredImg||null))||'',imgEl:null,transform:{ox:0,oy:0,scale:1},bg:'image',bgColor:'#1a1a2e',custom:!!g._custom,_cover:_coverMeta(g)};
+    // Общий выбор обложки Ч3–Ч4: сохранённый ручной выбор, затем HD исходника магазина,
+    // затем IGDB-поиск только без _coverSrc; свой товар (custom) не трогаем.
+    // Битый сохранённый выбор сам покажет тост и вернётся к автоподбору.
     const iconUrl=entry.imgUrl;
-    const hd=entry.custom?null:await _hdCoverUrl(entry.title);
-    const primary=hd||iconUrl;
+    const meta=entry._cover;
+    let pick=null;
+    if(!entry.custom){
+      try{
+        pick=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+          title:meta.title||entry.title,displayTitle:entry.title,custom:false,
+          currentUrl:entry.imgUrl,matchKey:meta.matchKey,stage:'story_batch'});
+      }catch(e){ jError('story_batch_hd',e.message,{title:entry.title}); }
+    }
+    const primary=(pick&&pick.url)||iconUrl;
+    const preloaded=pick&&pick.img&&pick.url===primary?pick.img:null;
     await new Promise(resolve=>{
       if(!primary){resolve();return;}
+      if(preloaded){entry.imgEl=preloaded;entry.imgUrl=primary;resolve();return;}
       const tryLoad=(url,fallback)=>{
         const img=new Image();img.crossOrigin='anonymous';
         img.onload=()=>{entry.imgEl=img;entry.imgUrl=url;resolve();};
