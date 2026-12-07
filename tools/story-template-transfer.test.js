@@ -281,3 +281,133 @@ test('отмена подтверждения не меняет ни раскл�
     assert.equal(story.api[`_st${key[0].toUpperCase()}${key.slice(1)}`], before[key], `${key} не изменился`);
   }
 });
+
+test('одна игра: полный набор элементов переносится в редактор', () => {
+  const story = loadStory({ confirmResult: true });
+  const game = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    discount: 25,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  const oldEls = [{ type: 'overlay', x: 1, y: 2, w: 3, h: 4, text: 'старое', fontSize: 10, opacity: 1 }];
+  const logoImg = { width: 128, height: 128 };
+  setStoryState(story, {
+    games: [game],
+    els: oldEls,
+    gameCount: 1,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: { [story.api._stDK(game)]: 'Короткое описание' },
+    descGame: 0,
+    descOn: true,
+    qrOn: true,
+    logoImg,
+    logoUrl: 'https://example.test/logo.png',
+    logoPos: 'tr',
+  });
+
+  story.api._stTemplateToEditor();
+
+  const W = story.api.STORY_W;
+  const H = story.api.STORY_H;
+  assert.equal(W, 1080, 'ширина кадра сторис');
+  assert.equal(H, 1920, 'высота кадра сторис');
+
+  // Геометрия текущей функции: slotH=1920, cardH=round(1920*0.42),
+  // cardY=slotH-cardH, titleH=round(cardH*0.30), qs=min(449, round(1080*0.20)).
+  const cardH = 806;
+  const cardY = 1114;
+  const titleH = 242;
+  const qs = 216;
+  const pad = 18;
+
+  // Старая раскладка заменена, режим — редактор, выделения нет (осталось -1 по умолчанию).
+  assert.notEqual(story.api._stEls, oldEls, 'массив элементов заменён новым');
+  assert.equal(story.api._stEls.length, 7, 'пять видов элементов на одну игру');
+  assert.ok(!story.api._stEls.includes(oldEls[0]), 'посторонний элемент не переехал');
+  assert.equal(story.api._stMode, 'editor');
+  assert.equal(story.api._stSel, -1, 'выделение не выставлено');
+
+  // Сам шаблон и слот не разрушаются: тот же объект игры, те же настройки.
+  assert.equal(story.api._stG[0], game, '_stG[0] остался тем же объектом');
+  assert.equal(story.api._stG.length, 1);
+  assert.equal(story.api._stGameCount, 1);
+  assert.equal(story.api._stTplId, 'poster');
+  assert.equal(story.api._stBgStyle, 'blur');
+  assert.equal(story.api._stDescOn, true);
+  assert.equal(story.api._stQrOn, true);
+
+  const types = Array.from(story.api._stEls, (el) => el.type);
+  assert.deepEqual(
+    types,
+    ['overlay', 'overlay', 'overlay', 'price', 'sticker', 'qr', 'logo'],
+    'порядок и типы элементов как в переносе',
+  );
+  const [bg, title, desc, price, sticker, qr, logo] = story.api._stEls;
+
+  // Фон-плашка под текстом.
+  assert.equal(bg.text, '');
+  assert.equal(bg.bgColor, 'rgba(8,8,20,0.92)');
+  assert.deepEqual([bg.x, bg.y, bg.w, bg.h], [0, cardY, W, cardH], 'плашка во всю ширину нижней части слота');
+
+  // Заголовок: метка платформы есть (по умолчанию _stPlatOn).
+  assert.equal(title.text, 'Игра Один (PS5)');
+  assert.equal(title.fontSize, 38);
+  assert.deepEqual([title.x, title.y, title.w, title.h], [pad, cardY + 10, 810, titleH], 'заголовок в верхней полосе плашки');
+
+  // Описание: берётся короткий текст по ключу игры.
+  assert.equal(desc.text, 'Короткое описание');
+  assert.equal(desc.fontSize, 30);
+  assert.deepEqual([desc.x, desc.y, desc.w, desc.h], [pad, cardY + 14 + titleH, 810, 432], 'описание между заголовком и ценой');
+
+  // Цена: тот же формат, что в шаблоне, и привязка к адресу игры (_gu).
+  assert.equal(price.text, story.api._stPriceTxt(1990));
+  assert.equal(price.fontSize, 68);
+  assert.equal(price._gu, game._gameUrl, 'цена помнит адрес игры для перецепки каталога');
+  assert.deepEqual([price.x, price.y, price.w, price.h], [pad, cardY + cardH - 110, 400, 100], 'цена у нижней кромки плашки');
+
+  // Скидка: стикер только потому, что у игры есть discount.
+  assert.equal(sticker.text, '-25%');
+  assert.equal(sticker.text, story.api._stDiscTxt(25));
+  assert.equal(sticker.shape, 'pill');
+  assert.deepEqual([sticker.x, sticker.y, sticker.w, sticker.h], [W - 260, 20, 220, 80], 'стикер в правом верхнем углу слота');
+
+  // QR: отдельный элемент со ссылкой игры, картинка ставится асинхронно.
+  const qUrl = game._gameUrl;
+  assert.equal(qr.gameUrl, qUrl);
+  assert.equal(qr.logoUrl, story.api._stQrSrc(qUrl));
+  assert.equal(qr.imgEl, null, 'картинка QR ещё не загружена');
+  assert.deepEqual([qr.x, qr.y, qr.w, qr.h], [W - qs - pad - 6, cardY + cardH - qs - 16, qs, qs], 'QR в правом нижнем углу плашки');
+
+  // Логотип: готовый объект переиспользуется, размер 13% меньшей стороны.
+  assert.equal(logo.logoUrl, 'https://example.test/logo.png');
+  assert.equal(logo.imgEl, logoImg, 'загруженный логотип не грузится заново');
+  assert.deepEqual([logo.x, logo.y, logo.w, logo.h], [W - 140 - 32, 32, 140, 140], 'логотип в правом верхнем углу кадра');
+
+  // Ничего не выходит за кадр 1080×1920.
+  for (const el of story.api._stEls) {
+    assert.ok(el.x >= 0 && el.y >= 0, `${el.type}: левый/верхний край в кадре`);
+    assert.ok(el.x + el.w <= W && el.y + el.h <= H, `${el.type}: правый/нижний край в кадре`);
+  }
+
+  // Ровно один запрос картинки — QR; логотип уже загружен.
+  assert.equal(story.images.length, 1, 'одна загрузка картинки — QR');
+  const [qrImg] = story.images;
+  assert.equal(qrImg.src, qr.logoUrl);
+  assert.equal(qrImg.crossOrigin, 'anonymous', 'crossOrigin обязателен для канваса');
+
+  // Журнал: перенос и смена режима; ошибок и тостов нет.
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(story.events)),
+    [
+      ['used', { feature: 'templateToEditor', tpl: 'poster', els: 7, gameCount: 1 }],
+      ['used', { feature: 'storyMode', from: 'templates', to: 'editor', els: 7 }],
+    ],
+    'событие templateToEditor и storyMode',
+  );
+  assert.deepEqual(story.errors, []);
+  assert.deepEqual(story.toasts, []);
+});
