@@ -411,3 +411,304 @@ test('одна игра: полный набор элементов перено
   assert.deepEqual(story.errors, []);
   assert.deepEqual(story.toasts, []);
 });
+
+test('две игры: у первой описание и скидка, у второй только цена', () => {
+  const story = loadStory({ confirmResult: true });
+  const game1 = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    discount: 25,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  const game2 = {
+    id: 2,
+    title: 'Игра Два',
+    plat: 'PS4',
+    priceRUB: 2490,
+    _gameUrl: 'https://poigraem.shop/?game=2',
+  };
+  const logoImg = { width: 128, height: 128 };
+  setStoryState(story, {
+    games: [game1, game2],
+    els: [],
+    gameCount: 2,
+    tplId: 'hero',
+    bgStyle: 'image',
+    shortDescs: { [story.api._stDK(game1)]: 'Описание первой игры' },
+    descGame: 0,
+    descOn: true,
+    qrOn: true,
+    logoImg,
+    logoUrl: 'https://example.test/logo.png',
+    logoPos: 'tr',
+  });
+
+  story.api._stTemplateToEditor();
+
+  const W = story.api.STORY_W;
+  const H = story.api.STORY_H;
+  // slotH=960, qs=min(round(960*0.30*0.78), round(1080*0.20)) = 216.
+  const slotH = 960;
+  const qs = 216;
+  const pad = 18;
+  const titleH1 = 121; // круг(403*0.30), где 403 = круг(960*0.42) — плашка с описанием
+  const cardH1 = 403;
+  const cardY1 = slotH - cardH1;
+  const cardH2 = 288; // круг(960*0.30) — плашка без описания
+  const cardY2 = slotH + slotH - cardH2;
+  const textW = W - pad * 2 - (qs + pad);
+
+  assert.equal(story.api._stEls.length, 11, '6 элементов первой игры + 4 второй + логотип');
+  assert.equal(story.api._stMode, 'editor');
+  assert.deepEqual(story.api._stG, [game1, game2], 'слоты не тронуты');
+
+  const [bg1, title1, desc1, price1, sticker1, qr1, bg2, title2, price2, qr2, logo] = story.api._stEls;
+
+  // Первая игра: плашка, заголовок, описание, цена, стикер, QR.
+  assert.deepEqual(
+    Array.from([bg1, title1, desc1, price1, sticker1, qr1], (el) => el.type),
+    ['overlay', 'overlay', 'overlay', 'price', 'sticker', 'qr'],
+  );
+  assert.deepEqual([bg1.y, bg1.h], [cardY1, cardH1], 'фон-плашка первой игры');
+  assert.equal(title1.text, 'Игра Один (PS5)');
+  assert.deepEqual([title1.y, title1.w, title1.h], [cardY1 + 10, textW, titleH1]);
+  assert.equal(desc1.text, 'Описание первой игры');
+  assert.deepEqual([desc1.y, desc1.h], [cardY1 + 14 + titleH1, Math.max(40, cardH1 - (titleH1 + 14) - 118)]);
+  assert.equal(price1.text, story.api._stPriceTxt(1990));
+  assert.equal(price1._gu, game1._gameUrl);
+  assert.equal(sticker1.text, '-25%');
+  assert.deepEqual([sticker1.y], [20], 'стикер первой игры под верхним краем её слота');
+  assert.deepEqual([qr1.x, qr1.y, qr1.w, qr1.h], [W - qs - pad - 6, cardY1 + cardH1 - qs - 16, qs, qs]);
+
+  // Вторая игра: плашка, заголовок, цена, QR — без описания и без стикера.
+  assert.deepEqual(
+    Array.from([bg2, title2, price2, qr2], (el) => el.type),
+    ['overlay', 'overlay', 'price', 'qr'],
+  );
+  assert.deepEqual([bg2.y, bg2.h], [cardY2, cardH2], 'фон-плашка второй игры прижата к её слоту');
+  assert.equal(title2.text, 'Игра Два (PS4)');
+  assert.equal(price2.text, story.api._stPriceTxt(2490));
+  assert.equal(price2._gu, game2._gameUrl);
+  assert.deepEqual([qr2.x, qr2.y, qr2.w, qr2.h], [W - qs - pad - 6, cardY2 + cardH2 - qs - 16, qs, qs]);
+
+  // Один логотип на всю раскладку.
+  assert.equal(logo.type, 'logo');
+  assert.equal(logo.imgEl, logoImg);
+  assert.deepEqual([logo.x, logo.y, logo.w, logo.h], [W - 140 - 32, 32, 140, 140]);
+
+  // Ничего не выходит за кадр.
+  for (const el of story.api._stEls) {
+    assert.ok(el.x >= 0 && el.y >= 0, `${el.type}: левый/верхний край в кадре`);
+    assert.ok(el.x + el.w <= W && el.y + el.h <= H, `${el.type}: правый/нижний край в кадре`);
+  }
+
+  // Две загрузки картинки — по одному QR на игру; логотип уже загружен.
+  assert.equal(story.images.length, 2, 'по одному QR на игру');
+  assert.deepEqual(
+    story.images.map((img) => img.src),
+    [qr1.logoUrl, qr2.logoUrl],
+  );
+  for (const img of story.images) assert.equal(img.crossOrigin, 'anonymous');
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(story.events)),
+    [
+      ['used', { feature: 'templateToEditor', tpl: 'hero', els: 11, gameCount: 2 }],
+      ['used', { feature: 'storyMode', from: 'templates', to: 'editor', els: 11 }],
+    ],
+  );
+  assert.deepEqual(story.errors, []);
+  assert.deepEqual(story.toasts, []);
+});
+
+test('три игры: разные цены, одна скидка, одно описание', () => {
+  const story = loadStory({ confirmResult: true });
+  const game1 = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  const game2 = {
+    id: 2,
+    title: 'Игра Два',
+    plat: 'PS4',
+    priceRUB: 2490,
+    discount: 30,
+    _gameUrl: 'https://poigraem.shop/?game=2',
+  };
+  const game3 = {
+    id: 3,
+    title: 'Игра Три',
+    plat: 'PS5',
+    priceRUB: 3990,
+    _gameUrl: 'https://poigraem.shop/?game=3',
+  };
+  const logoImg = { width: 128, height: 128 };
+  setStoryState(story, {
+    games: [game1, game2, game3],
+    els: [],
+    gameCount: 3,
+    tplId: 'neon',
+    bgStyle: 'glow',
+    shortDescs: { [story.api._stDK(game1)]: 'Описание единственной игры' },
+    descGame: 0,
+    descOn: true,
+    qrOn: true,
+    logoImg,
+    logoUrl: 'https://example.test/logo.png',
+    logoPos: 'tr',
+  });
+
+  story.api._stTemplateToEditor();
+
+  const W = story.api.STORY_W;
+  const H = story.api.STORY_H;
+  // slotH=640, qs=min(round(640*0.30*0.78), 216) = 150.
+  const slotH = 640;
+  const qs = 150;
+  const pad = 18;
+  const cardH1 = 269; // круг(640*0.42) — с описанием
+  const cardY1 = slotH - cardH1;
+  const cardH23 = 192; // круг(640*0.30) — без описания
+  const cardY2 = slotH + slotH - cardH23;
+  const cardY3 = slotH + slotH + slotH - cardH23;
+  const titleH1 = Math.round(cardH1 * 0.30);
+  const titleH23 = Math.round(cardH23 * 0.30);
+  const textW = W - pad * 2 - (qs + pad);
+
+  assert.equal(story.api._stEls.length, 15, '5+5+4 элемента игр + логотип');
+  assert.deepEqual(story.api._stG, [game1, game2, game3]);
+
+  const [
+    bg1, title1, desc1, price1, qr1,
+    bg2, title2, price2, sticker2, qr2,
+    bg3, title3, price3, qr3,
+    logo,
+  ] = story.api._stEls;
+
+  // Три пары «плашка + заголовок».
+  assert.deepEqual(
+    Array.from([bg1, bg2, bg3], (el) => el.type),
+    ['overlay', 'overlay', 'overlay'],
+  );
+  assert.deepEqual(
+    Array.from([title1, title2, title3], (el) => el.type),
+    ['overlay', 'overlay', 'overlay'],
+  );
+
+  // Плашки прижаты к своим слотам.
+  assert.deepEqual([bg1.y, bg1.h], [cardY1, cardH1]);
+  assert.deepEqual([bg2.y, bg2.h], [cardY2, cardH23]);
+  assert.deepEqual([bg3.y, bg3.h], [cardY3, cardH23]);
+
+  // Заголовки: метка платформы у каждой игры.
+  assert.equal(title1.text, 'Игра Один (PS5)');
+  assert.equal(title2.text, 'Игра Два (PS4)');
+  assert.equal(title3.text, 'Игра Три (PS5)');
+  assert.deepEqual([title1.y, title1.h], [cardY1 + 10, titleH1]);
+  assert.deepEqual([title2.y, title2.h], [cardY2 + 10, titleH23]);
+  assert.deepEqual([title3.y, title3.h], [cardY3 + 10, titleH23]);
+  for (const t of [title1, title2, title3]) assert.equal(t.w, textW);
+
+  // Описание только у первой игры, скидка только у второй.
+  assert.equal(desc1.text, 'Описание единственной игры');
+  assert.equal(story.api._stEls.filter((el) => el.type === 'overlay' && el.fontSize === 30).length, 1);
+  assert.equal(sticker2.text, '-30%');
+  assert.deepEqual([sticker2.y], [slotH + 20], 'стикер второй игры под верхним краем её слота');
+  assert.equal(story.api._stEls.filter((el) => el.type === 'sticker').length, 1);
+
+  // Три цены, каждая со своим адресом.
+  assert.deepEqual(
+    [price1.text, price2.text, price3.text],
+    [story.api._stPriceTxt(1990), story.api._stPriceTxt(2490), story.api._stPriceTxt(3990)],
+  );
+  assert.deepEqual([price1._gu, price2._gu, price3._gu], [game1._gameUrl, game2._gameUrl, game3._gameUrl]);
+
+  // Три QR по 150.
+  assert.deepEqual(Array.from([qr1, qr2, qr3], (el) => el.type), ['qr', 'qr', 'qr']);
+  for (const q of [qr1, qr2, qr3]) assert.deepEqual([q.w, q.h], [qs, qs]);
+  assert.deepEqual([qr1.y], [cardY1 + cardH1 - qs - 16]);
+  assert.deepEqual([qr2.y], [cardY2 + cardH23 - qs - 16]);
+  assert.deepEqual([qr3.y], [cardY3 + cardH23 - qs - 16]);
+
+  // Один логотип.
+  assert.equal(logo.type, 'logo');
+  assert.equal(story.api._stEls.filter((el) => el.type === 'logo').length, 1);
+
+  // Ничего не выходит за кадр.
+  for (const el of story.api._stEls) {
+    assert.ok(el.x >= 0 && el.y >= 0, `${el.type}: левый/верхний край в кадре`);
+    assert.ok(el.x + el.w <= W && el.y + el.h <= H, `${el.type}: правый/нижний край в кадре`);
+  }
+
+  // Три загрузки — по одной на QR.
+  assert.equal(story.images.length, 3, 'по одному QR на игру');
+  assert.deepEqual(
+    story.images.map((img) => img.src),
+    [qr1.logoUrl, qr2.logoUrl, qr3.logoUrl],
+  );
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(story.events)),
+    [
+      ['used', { feature: 'templateToEditor', tpl: 'neon', els: 15, gameCount: 3 }],
+      ['used', { feature: 'storyMode', from: 'templates', to: 'editor', els: 15 }],
+    ],
+  );
+  assert.deepEqual(story.errors, []);
+  assert.deepEqual(story.toasts, []);
+});
+
+// Текущее поведение, а не желаемое: перенос кладёт описание у КАЖДОЙ игры, у которой есть
+// короткий текст, и не сверяется с _stDescGame (шаблон показывает описание только у выбранной
+// игры). Если короткие тексты есть у двух игр, а _stDescGame указывает на одну, в редакторе
+// окажется два описания. Это расхождение с шаблоном — кандидат в новую карточку, подробно
+// описано в docs/story-template-transfer-acceptance-2026-12.md (Ч6). Код не меняем.
+test('расхождение: описание переносится у каждой игры с коротким текстом, а не только у _stDescGame', () => {
+  const story = loadStory({ confirmResult: true });
+  const game1 = {
+    id: 1,
+    title: 'Игра Один',
+    plat: 'PS5',
+    priceRUB: 1990,
+    _gameUrl: 'https://poigraem.shop/?game=1',
+  };
+  const game2 = {
+    id: 2,
+    title: 'Игра Два',
+    plat: 'PS4',
+    priceRUB: 2490,
+    _gameUrl: 'https://poigraem.shop/?game=2',
+  };
+  setStoryState(story, {
+    games: [game1, game2],
+    els: [],
+    gameCount: 2,
+    tplId: 'poster',
+    bgStyle: 'blur',
+    shortDescs: {
+      [story.api._stDK(game1)]: 'Текст первой',
+      [story.api._stDK(game2)]: 'Текст второй',
+    },
+    descGame: 1,
+    descOn: true,
+    qrOn: true,
+    logoImg: null,
+    logoUrl: '',
+    logoPos: 'none',
+  });
+
+  story.api._stTemplateToEditor();
+
+  const descEls = story.api._stEls.filter((el) => el.type === 'overlay' && el.fontSize === 30);
+  assert.equal(descEls.length, 2, 'описание создано у обеих игр, хотя выбран только один слот');
+  assert.deepEqual(
+    Array.from(descEls, (el) => el.text),
+    ['Текст первой', 'Текст второй'],
+  );
+  assert.equal(story.api._stDescGame, 1, '_stDescGame не изменён');
+});
