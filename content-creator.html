@@ -2315,10 +2315,19 @@ function _coverChoiceHas(g,explicitKey){
 // и ужимаем в JPEG (длинная сторона ≤ COVER_CHOICE_MAX, без апскейла), иначе localStorage
 // быстро переполнится. Ошибки декодирования/кодирования и переполнение — тостом, прежняя
 // запись при этом цела. Возвращает Promise<{ok,key,url} | {ok:false,reason}>.
-function _coverChoiceSet(g,url,explicitKey){
+// opts.isCurrent — проверка «слот всё ещё тот же» перед записью. Декодирование и кодирование
+// data: асинхронны: пока они идут, слот могли очистить или заменить перетаскиванием (разовая
+// правка, N-107). Такой поздний результат не должен попасть в хранилище поверх новой обложки.
+function _coverChoiceSet(g,url,explicitKey,opts){
   const key=explicitKey||_coverChoiceKey(g);
   if(!key) return Promise.resolve({ok:false,reason:'key'});
+  const current=opts&&typeof opts.isCurrent==='function'?opts.isCurrent:null;
+  const stillCurrent=()=>{
+    if(!current) return true;
+    try{ return current()!==false; }catch(e){ return false; }
+  };
   const write=v=>{
+    if(!stillCurrent()) return {ok:false,reason:'stale'};
     if(typeof v!=='string'||!v) return {ok:false,reason:'empty'};
     try{
       localStorage.setItem(COVER_CHOICE_PREFIX+key,JSON.stringify({url:v,ts:Date.now()}));
@@ -2356,6 +2365,9 @@ function _coverChoiceSet(g,url,explicitKey){
           }catch(e){ hasAlpha=/^data:image\/(png|webp|gif)/i.test(url); }
           out=hasAlpha?c.toDataURL('image/png'):c.toDataURL('image/jpeg',0.85);
         }catch(e){ return fail('encode'); }
+        // Кодирование закончилось — только теперь решаем, писать ли: за это время слот мог
+        // смениться (перетаскивание/очистка) или выбор сбросили (поколение ключа).
+        if(!stillCurrent()) return resolve({ok:false,reason:'stale'});
         resolve(write(out));
       }catch(e){ fail('encode'); }
     };
@@ -4471,11 +4483,14 @@ function _coverChoiceSaveFromSlot(target,slotObj,ver,url,matchKey){
   if(!key) return Promise.resolve({ok:false,reason:'key'});
   const list=target==='story'?_stG:collageCovers;
   const gen=_coverChoiceGenOf(key);
+  // Одна проверка до постановки в очередь и вторая — после асинхронного кодирования data:
+  // если слот заменили/очистили (в том числе перетаскиванием, которое по N-107 не запоминается)
+  // или выбор сбросили, поздняя запись не применяется.
+  const isCurrent=()=>_coverChoiceGenOf(key)===gen&&!!_covStill(list,slotObj,ver);
   const prev=_coverChoiceWrites.get(key)||Promise.resolve();
   const task=prev.catch(()=>{}).then(()=>{
-    if(_coverChoiceGenOf(key)!==gen) return {ok:false,reason:'stale'};
-    if(!_covStill(list,slotObj,ver)) return {ok:false,reason:'stale'};
-    return _coverChoiceSet(null,url,key).then(res=>{
+    if(!isCurrent()) return {ok:false,reason:'stale'};
+    return _coverChoiceSet(null,url,key,{isCurrent}).then(res=>{
       // Сброс случился, пока data: кодировалось, — устаревшую запись убираем.
       if(_coverChoiceGenOf(key)!==gen){
         try{ localStorage.removeItem(COVER_CHOICE_PREFIX+key); }catch(e){}
