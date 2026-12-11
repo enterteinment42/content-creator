@@ -720,13 +720,9 @@ test('Ч2: разрешённые хосты узнаются по hostname', ()
   }
 });
 
-test('Ч2: IGDB — тот же id, t_cover_small для сравнения и t_1080p для HD', () => {
-  assert.equal(internals._hdIgdbAtSize(IGDB_SRC, 't_cover_small'),
-    'https://images.igdb.com/igdb/image/upload/t_cover_small/co9abc.jpg');
-  assert.equal(internals._hdIgdbAtSize(IGDB_SRC, 't_1080p'),
+test('Ч2: IGDB — тот же id при запросе t_1080p', () => {
+  assert.equal(internals._hdSourceAt(IGDB_SRC, 't_1080p'),
     'https://images.igdb.com/igdb/image/upload/t_1080p/co9abc.jpg');
-  assert.equal(internals._hdSourceAt(IGDB_SRC, 't_cover_small'),
-    'https://images.igdb.com/igdb/image/upload/t_cover_small/co9abc.jpg');
   assert.equal(internals._hdIgdbAtSize('https://images.igdb.com/igdb/image/upload/co9abc.jpg', 't_1080p'), null);
 });
 
@@ -742,7 +738,7 @@ test('Ч2: PS Store — w=300 для сравнения, w=1080 для HD, пр�
 });
 
 test('Ч2: IGDB — совпало, HD берётся исходником t_1080p через прокси', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const b = sourceBrowser({ patterns: {
     [ICON]: makePixels(),
@@ -774,7 +770,7 @@ test('Ч2: PS Store — совпало, HD берётся w=1080, сравнен
 });
 
 test('Ч2: близкая другая обложка остаётся icon, крупный исходник не грузится', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const b = sourceBrowser({ patterns: {
     [ICON]: makePixels(),
     [proxied(cmpRaw)]: makePixels({ plate: [201, 162, 39] }),
@@ -806,7 +802,7 @@ test('Ч2: ошибка загрузки icon (CORS/битый) оставляе
 });
 
 test('Ч2: ошибка загрузки уменьшенного исходника оставляет icon', async () => {
-  const cmpUrl = proxied(internals._hdSourceAt(IGDB_SRC, 't_cover_small'));
+  const cmpUrl = proxied(IGDB_SRC);
   const b = sourceBrowser({ load: (src) => (src === cmpUrl ? 'error' : 'load') });
   const res = await internals._hdSourceCover(ICON, IGDB_SRC);
   assert.equal(res.reason, 'compare-load');
@@ -814,7 +810,7 @@ test('Ч2: ошибка загрузки уменьшенного исходни
 });
 
 test('Ч2: ошибка загрузки самого HD оставляет icon', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullUrl = proxied(internals._hdSourceAt(IGDB_SRC, 't_1080p'));
   const b = sourceBrowser({
     patterns: { [ICON]: makePixels(), [proxied(cmpRaw)]: makePixels({ noise: 1 }) },
@@ -827,7 +823,7 @@ test('Ч2: ошибка загрузки самого HD оставляет icon
 });
 
 test('Ч2: несовместимые пропорции оставляют icon', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const cmpUrl = proxied(cmpRaw);
   const b = sourceBrowser({
     patterns: { [ICON]: makePixels(), [cmpUrl]: makePixels({ noise: 1 }) },
@@ -840,7 +836,7 @@ test('Ч2: несовместимые пропорции оставляют icon
 });
 
 test('Ч2: малоинформативный (однотонный) исходник оставляет icon', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const b = sourceBrowser({ patterns: {
     [ICON]: makePixels({ flat: true }),
     [proxied(cmpRaw)]: makePixels({ flat: true }),
@@ -851,7 +847,7 @@ test('Ч2: малоинформативный (однотонный) исход�
 });
 
 test('Ч2: ошибка декодирования пикселей оставляет icon', async () => {
-  const cmpUrl = proxied(internals._hdSourceAt(IGDB_SRC, 't_cover_small'));
+  const cmpUrl = proxied(IGDB_SRC);
   const b = sourceBrowser({
     patterns: { [ICON]: makePixels(), [cmpUrl]: makePixels({ noise: 1 }) },
     pixelFn: (canvas) => {
@@ -874,7 +870,7 @@ test('Ч2: таймаут загрузки оставляет icon', async () =>
 
 test('Ч2: icon может быть data:, сравнение идёт по нему', async () => {
   const icon = 'data:image/jpeg;base64,AAAA';
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const b = sourceBrowser({ patterns: {
     [icon]: makePixels(),
@@ -887,7 +883,7 @@ test('Ч2: icon может быть data:, сравнение идёт по не
 });
 
 test('Ч2: уже загруженный icon из превью не качается второй раз', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const b = sourceBrowser({ patterns: {
     [proxied(cmpRaw)]: makePixels({ noise: 1 }),
@@ -935,7 +931,7 @@ test('Ч3: свой товар и ручная замена слота проп�
 });
 
 test('Ч3: _coverSrc — HD исходника без поиска IGDB', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const b = sourceBrowser({ patterns: {
     [ICON]: makePixels(),
@@ -957,7 +953,7 @@ test('Ч3: _coverSrc — HD исходника без поиска IGDB', async 
 });
 
 test('Ч3: _coverSrc — расхождение отпечатка оставляет icon и не ищет IGDB', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const b = sourceBrowser({ patterns: {
     [ICON]: makePixels(),
     [proxied(cmpRaw)]: makePixels({ plate: [201, 162, 39] }),
@@ -986,7 +982,7 @@ test('Ч3: неизвестный источник _coverSrc оставляет 
 });
 
 test('Ч3: ошибка HD из _coverSrc оставляет icon без поиска', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const fullUrl = proxied(fullRaw);
   const b = sourceBrowser({
@@ -1071,7 +1067,7 @@ test('Ч3: HD из поиска не доехал — фолбэк на icon', a
 });
 
 test('Ч3: уже загруженный icon из превью не качается второй раз', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const b = sourceBrowser({ patterns: {
     [proxied(cmpRaw)]: makePixels({ noise: 1 }),
@@ -1234,7 +1230,7 @@ test('Ч4: отказ хранилища не затирает прежнюю з
 
 test('Ч4: битая сохранённая ссылка — тост, автоподбор и запись сохранена', async () => {
   const BAD = 'https://api.poigraem.shop/image/covers/gone.jpg';
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const g = { ...BF6, icon: ICON, _coverSrc: IGDB_SRC };
   sourceBrowser({
@@ -1367,12 +1363,13 @@ test('Ч5: сторис начинает с сохранённого выбор�
   }
 });
 
-test('Ч5: сторис берёт HD исходника магазина по данным слота', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+test('Ч5: сторис сравнивает icon с точным IGDB-адресом магазина перед загрузкой HD', async () => {
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const b = sourceBrowser({ patterns: {
     [ICON]: makePixels(),
     [proxied(cmpRaw)]: makePixels({ noise: 1 }),
+    [proxied(internals._hdSourceAt(IGDB_SRC, 't_cover_small'))]: makePixels({ plate: [201, 162, 39] }),
     [proxied(fullRaw)]: makePixels(),
   } });
   stubUi();
@@ -1384,6 +1381,37 @@ test('Ч5: сторис берёт HD исходника магазина по �
     assert.deepEqual(b.images.requests.map((r) => r.src), [ICON, proxied(cmpRaw), proxied(fullRaw)]);
   } finally {
     restoreUi();
+  }
+});
+
+test('Сторис: устаревший источник NFS Deluxe заменяется только той же обложкой PS Store', async () => {
+  const oldSrc = 'https://images.igdb.com/igdb/image/upload/t_cover_big/coamhs.jpg';
+  const psSrc = 'https://image.api.playstation.com/cdn/EP0006/CUSA01866_00/HGC5Mv190QypRgFuPeUpRLhqsLwW08YF.png';
+  const psCompare = proxied(psSrc + '?w=300');
+  const psHd = proxied(psSrc + '?w=1080');
+  const title = 'Need for Speed™ Deluxe Edition';
+  for (const [psPattern, expectedUrl] of [
+    [makePixels({ noise: 1 }), psHd],
+    [makePixels({ plate: [201, 162, 39] }), ICON],
+  ]) {
+    const b = sourceBrowser({ patterns: {
+      [ICON]: makePixels(),
+      [proxied(oldSrc)]: makePixels({ plate: [201, 162, 39] }),
+      [psCompare]: psPattern,
+      [psHd]: makePixels(),
+    }, load: (url) => url === proxied(oldSrc) && expectedUrl === psHd ? 'error' : 'load' });
+    stubUi();
+    try {
+      setStorySlots([storySlot({ title, _cover: { ...storySlot()._cover, title, coverSrc: oldSrc } })]);
+      await internals._stUpgradeSlotHD(0);
+      assert.equal(evaluate('_stG[0].imgUrl'), expectedUrl);
+      const expected = expectedUrl === psHd
+        ? [ICON, psCompare, psHd]
+        : [ICON, psCompare, ICON, proxied(oldSrc)];
+      assert.deepEqual(b.images.requests.map(r => r.src), expected);
+    } finally {
+      restoreUi();
+    }
   }
 });
 
@@ -1823,7 +1851,7 @@ test('N-189: отказ хранилища после кодирования о�
 // Здесь проверяем ту же композицию без сети на подставных IGDB/PS Store и битом выборе.
 
 test('Ч8: аудит берёт HD исходника IGDB и не читает сохранённый выбор браузера', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   const fullRaw = internals._hdSourceAt(IGDB_SRC, 't_1080p');
   const SAVED = 'https://api.poigraem.shop/image/covers/bf6-saved.jpg';
   const b = sourceBrowser({
@@ -1866,7 +1894,7 @@ test('Ч8: аудит берёт HD исходника PS Store без поис�
 });
 
 test('Ч8: устаревший _coverSrc (обложку меняли в админке) — icon без поиска', async () => {
-  const cmpRaw = internals._hdSourceAt(IGDB_SRC, 't_cover_small');
+  const cmpRaw = IGDB_SRC;
   sourceBrowser({ patterns: {
     [ICON]: makePixels(),
     [proxied(cmpRaw)]: makePixels({ plate: [201, 162, 39] }),

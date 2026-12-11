@@ -111,7 +111,7 @@ const srv = http.createServer((q, s) => { s.writeHead(200, { 'Content-Type': 'te
         fold(miss, extra);
         if (miss.length || extra.length >= 2) alien = { extra, miss };
       }
-      return { id: g.id, title: g.title, dt, src, coverSrc: g._coverSrc || '', w,
+      return { id: g.id, title: g.title, dt, src, coverSrc: pick.coverSrc || '', w,
         hd, tries, alien, source: pick.source, reason: pick.reason, sourceKind: pick.kind || null, custom: !!g._custom };
     };
     const queue = [...games], res = [];

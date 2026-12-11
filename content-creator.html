@@ -2130,11 +2130,18 @@ async function _hdCoverUrl(title){
 }
 // ── HD-обложка из исходника магазина (_coverSrc) ───────────
 // Магазин уже выбрал верную обложку и записал её исходник в снапшот (_coverSrc): IGDB t_cover_big,
-// PS Store image.api.playstation.com. icon — лёгкая копия той же обложки. Если icon и уменьшенный
-// исходник совпали грубым отпечатком — берём исходник крупно, без поиска IGDB. Не совпали — значит,
+// PS Store image.api.playstation.com. icon — лёгкая копия той же обложки. Если отпечатки icon
+// и исходника совпали — берём исходник крупно, без поиска IGDB. Не совпали — значит,
 // обложку в админке заменили руками (старый _coverSrc остаётся), и правильно взять icon как есть.
 // Неизвестный хост/битый адрес/ошибка загрузки/сомнение отпечатка тоже оставляют icon.
 const _HD_IGDB_HOST='images.igdb.com', _HD_PS_HOST='image.api.playstation.com';
+// У этих записей в каталоге остался адрес другой IGDB-обложки, а миниатюра взята из PS Store.
+const _HD_PS_REPLACEMENTS=new Map([
+  ['https://images.igdb.com/igdb/image/upload/t_cover_big/coamhs.jpg',
+    'https://image.api.playstation.com/cdn/EP0006/CUSA01866_00/HGC5Mv190QypRgFuPeUpRLhqsLwW08YF.png'],
+  ['https://images.igdb.com/igdb/image/upload/t_cover_big/cocogt.jpg',
+    'https://image.api.playstation.com/vulcan/ap/rnd/202109/0712/6jeo3lzP5YKupGe9rpUAWNlF.jpg'],
+]);
 // Порог отпечатка: консервативный (при сомнении остаётся icon). Числа подобраны разовой
 // калибровкой на парах «та же обложка в другом размере и формате (jpeg/avif/webp/png)» против
 // «другая обложка», «другая плашка/логотип издания», «кроп». dHash тут шумен на перекодировании
@@ -2165,8 +2172,7 @@ function _hdPsAtWidth(url,width){
     return u.toString();
   }catch(e){ return null; }
 }
-// Адрес исходника нужного размера: IGDB — t_cover_small для сравнения / t_1080p для HD;
-// PS Store — параметр w=300 / w=1080.
+// Адрес исходника нужного размера для IGDB и PS Store.
 function _hdSourceAt(url,size){
   const info=_hdSourceInfo(url);
   if(!info) return null;
@@ -2262,7 +2268,9 @@ function _hdFpSame(m){
 async function _hdSourceCover(icon,coverSrc,timeoutMs=8000,iconImg=null){
   const info=_hdSourceInfo(coverSrc);
   if(!info) return {url:null,reason:'source-unknown'};
-  const cmpRaw=_hdSourceAt(coverSrc,info.kind==='igdb'?'t_cover_small':300);
+  // Для миниатюры магазин скачивает сам IGDB-адрес из _coverSrc (обычно t_cover_big).
+  // Вариант t_cover_small теряет детали и может дать другой отпечаток той же обложки.
+  const cmpRaw=info.kind==='igdb'?coverSrc:_hdSourceAt(coverSrc,300);
   const fullRaw=_hdSourceAt(coverSrc,info.kind==='igdb'?'t_1080p':1080);
   if(!cmpRaw||!fullRaw) return {url:null,reason:'source-url'};
   if(!icon&&!iconImg) return {url:null,reason:'no-icon'};
@@ -2388,8 +2396,9 @@ function _coverChoiceClear(g,explicitKey){
 //   1) свой товар (_custom) или слот, заменённый руками в открытом окне (_replaced), —
 //      автоапгрейд не трогает: возвращаем текущую/лёгкую картинку;
 //   2) есть _coverSrc — HD того же источника (IGDB t_1080p / PS Store w=1080) только после
-//      совпадения отпечатка с icon и успешной загрузки. Не совпало / сомнение / чужой хост /
-//      битый адрес / ошибка загрузки — тихо остаётся icon (featuredImg — только если icon нет);
+//      совпадения отпечатка с icon и успешной загрузки. Для известных устаревших IGDB-адресов
+//      сначала сверяем с icon проверенный адрес PS Store.
+//      Если подходящий исходник не загрузился, оставляем icon (featuredImg — только если icon нет);
 //   3) _coverSrc нет — прежний поиск IGDB (_hdQueries по _displayTitle) с проверками издания
 //      и Double Pack N-77, включёнными явно (для старых вызовов они по-прежнему выключены).
 // Результат: {url, img, reason, source, base, title, kind, metrics, tries, coverSrc}.
@@ -2441,16 +2450,24 @@ async function _hdPickCover(g, opts){
   }
   const finish=res=>{ if(savedFailed) res.savedFailed=true; return res; };
   if(coverSrc){
-    let res=null;
-    try{ res=await _hdSourceCover(icon,coverSrc,timeoutMs,pick('iconImg',null)); }
-    catch(e){ res={url:null,reason:'error'}; }
+    let res=null, psResult=null;
+    const iconImg=pick('iconImg',null);
+    const psSrc=_HD_PS_REPLACEMENTS.get(coverSrc);
+    try{
+      // Подтверждённый источник должен работать даже при недоступности старого IGDB-адреса.
+      if(psSrc) psResult=await _hdSourceCover(icon,psSrc,timeoutMs,iconImg);
+      res=psResult?.url?{...psResult,reason:'ps-store-source'}:await _hdSourceCover(icon,coverSrc,timeoutMs,iconImg);
+    }catch(e){ res={url:null,reason:'error'}; }
     if(res&&res.url){
-      jEvent('hd_ok',{title:displayTitle,source:'coverSrc',kind:res.kind||null});
+      jEvent('hd_ok',{title:displayTitle,source:'coverSrc',kind:res.kind||null,reason:res.reason});
       return finish({url:res.url,img:res.img||null,reason:res.reason||'source',source:'source',base:baseUrl,
-        title:displayTitle,coverSrc,kind:res.kind||null,metrics:res.metrics||null,tries:[]});
+        title:displayTitle,coverSrc:psResult?.url?psSrc:coverSrc,kind:res.kind||null,metrics:res.metrics||null,tries:[]});
     }
     const reason=(res&&res.reason)||'source-miss';
     jEvent('hd_miss',{title:displayTitle,source:'coverSrc',reason,kind:(res&&res.kind)||null});
+    if(psResult?.reason==='compare-load'||psResult?.reason==='hd-load'){
+      _imgFail(stage,psSrc,{title:displayTitle,hd:true,reason:psResult.reason});
+    }
     // Диагностика загрузки — в существующем _imgFail; data: он сам сокращает, содержимое не пишет.
     if(reason==='icon-load'||reason==='compare-load'||reason==='hd-load'||reason==='error'){
       _imgFail(stage,coverSrc||icon,{title:displayTitle,hd:true,reason});
