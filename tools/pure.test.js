@@ -674,20 +674,53 @@ function makePixels({ plate = [15, 15, 15], badge = null, noise = 0, bg = 0, fla
 
 const fpOf = (pixels) => internals._hdFingerprint(pixels, 16, 16);
 
-function sourceBrowser({ patterns = {}, load, width = 300, height = 400, pixelFn, storageData, storage } = {}) {
+function sourceBrowser({ patterns = {}, load, width = 300, height = 400, pixelFn, storageData, storage, fetchHandler } = {}) {
   const bySrc = new Map(Object.entries(patterns));
   const canvases = createCanvases({
-    pixels: pixelFn || ((canvas) => {
+    pixels: pixelFn || ((canvas, x, y, w, h) => {
       const img = canvas._drawn[0] && canvas._drawn[0].img;
-      return bySrc.get(img && img._src) || makePixels();
+      const pattern = bySrc.get(img && img._src) || makePixels();
+      const pixels = new vmTypedArrays.Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        for (let col = 0; col < w; col++) {
+          const src = (Math.floor(row * 16 / h) * 16 + Math.floor(col * 16 / w)) * 4;
+          pixels.set(pattern.subarray(src, src + 4), (row * w + col) * 4);
+        }
+      }
+      return pixels;
     }),
   });
-  return installBrowser({ canvases, storageData, storage, imageOptions: { load, width, height } });
+  return installBrowser({ canvases, storageData, storage, fetchHandler, imageOptions: { load, width, height } });
 }
 
 test('Ч2: отпечаток принимает ту же обложку в лёгкой копии', () => {
   const m = internals._hdCompareFp(fpOf(makePixels()), fpOf(makePixels({ noise: 1 })));
   assert.equal(internals._hdFpSame(m), true, JSON.stringify(m));
+});
+
+test('Ч2: сравнение усредняет пиксели без уменьшения картинки браузером', async () => {
+  const cmp = proxied(IGDB_SRC);
+  const b = sourceBrowser({
+    width: (src) => src === ICON ? 264 : 370,
+    height: (src) => src === ICON ? 352 : 493,
+    pixelFn(canvas, x, y, w, h) {
+      const { img, args } = canvas._drawn[0];
+      assert.deepEqual(args, [0, 0, img.naturalWidth, img.naturalHeight]);
+      const pixels = new vmTypedArrays.Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        for (let col = 0; col < w; col++) {
+          const i = (row * w + col) * 4;
+          const detail = img.src === ICON ? (col % 2 ? 22 : -22) : 0;
+          pixels.set([35 + Math.floor(col * 150 / w) + detail,
+            50 + Math.floor(row * 120 / h), 80, 255], i);
+        }
+      }
+      return pixels;
+    },
+  });
+  const res = await internals._hdSourceCover(ICON, IGDB_SRC);
+  assert.equal(res.reason, 'source');
+  assert.equal(b.images.requests[1].src, cmp);
 });
 
 test('Ч2: отпечаток отклоняет другую плашку издания и значок', () => {
@@ -967,6 +1000,72 @@ test('Ч3: _coverSrc — расхождение отпечатка оставл�
   assert.equal(res.url, ICON);
   assert.equal(searchCalls, 0);
   assert.equal(b.images.requests.length, 2);
+});
+
+test('Ч3: устаревший исходник заменяется на PS Store только по совпадению картинки', async () => {
+  const other = PS_SRC.replace('AbC123', 'other');
+  const cmp = proxied(internals._hdSourceAt(PS_SRC, 300));
+  const full = proxied(internals._hdSourceAt(PS_SRC, 1080));
+  const wrongCmp = proxied(internals._hdSourceAt(other, 300));
+  const patterns = {
+    [proxied(IGDB_SRC)]: makePixels({ plate: [201, 162, 39] }),
+    [wrongCmp]: makePixels({ plate: [160, 180, 50] }),
+    [cmp]: makePixels({ noise: 1 }),
+  };
+  const b = sourceBrowser({
+    patterns,
+    fetchHandler: () => ({ ok: true, json: async () => ({ candidates: [
+      { name: 'Game: Deluxe Edition', coverUrl: other },
+      { name: 'Game: Deluxe Edition', coverUrl: PS_SRC }
+    ] }) }),
+    width: (src) => src === full ? 810 : 264,
+    height: (src) => src === full ? 1080 : 352,
+  });
+  const res = await internals._hdPickCover({ title: 'Game: Deluxe Edition', icon: ICON, _coverSrc: IGDB_SRC });
+  assert.equal(res.reason, 'ps-store-search');
+  assert.equal(res.url, full);
+  assert.equal(res.coverSrc, PS_SRC);
+  assert.equal(b.network.calls.length, 1);
+  assert.match(b.network.calls[0].url, /price-lookup\/api\/cover/);
+  assert.ok(b.images.requests.every(r => r.src !== proxied(internals._hdSourceAt(other, 1080))));
+});
+
+test('Ч3: устаревший исходник сборника не блокирует совпадающий Double Pack', async () => {
+  const doublePack = 'https://images.igdb.com/igdb/image/upload/t_cover_big/co6qsa.jpg';
+  const b = sourceBrowser({ patterns: {
+    [proxied(IGDB_SRC)]: makePixels({ plate: [200, 145, 45] }),
+    [proxied(doublePack)]: makePixels({ noise: 1 }),
+  } });
+  const res = await internals._hdPickCover({
+    title: 'Far Cry® 5 + Far Cry® New Dawn Complete Edition', icon: ICON, _coverSrc: IGDB_SRC,
+  }, {
+    search: async () => ({
+      confidence: 'low', matched: 'Far Cry 5 + Far Cry: New Dawn Double Pack', cover: doublePack,
+    }),
+  });
+  assert.equal(res.reason, 'igdb-double-pack');
+  assert.equal(res.url, proxied(internals._hdSourceAt(doublePack, 't_1080p')));
+  assert.equal(b.network.calls.length, 0);
+});
+
+test('Ч3: другой арт PS Store подходит только точному изданию и без ручного замка', async () => {
+  const full = proxied(internals._hdSourceAt(PS_SRC, 1080));
+  const patterns = {
+    [proxied(IGDB_SRC)]: makePixels({ plate: [200, 145, 45] }),
+    [proxied(internals._hdSourceAt(PS_SRC, 300))]: makePixels({ bg: 90 }),
+  };
+  let name = 'Game: Complete Edition';
+  sourceBrowser({
+    patterns,
+    fetchHandler: () => ({ ok: true, json: async () => ({ candidates: [{ name, coverUrl: PS_SRC }] }) }),
+    width: (src) => src === full ? 1024 : 264,
+    height: (src) => src === full ? 1024 : 352,
+  });
+  const g = { title: name, icon: ICON, _coverSrc: IGDB_SRC };
+  assert.equal((await internals._hdPickCover(g)).url, full);
+  assert.equal((await internals._hdPickCover({ ...g, _manualIcon: true })).url, ICON);
+  name = 'Game: Ultimate Edition';
+  assert.equal((await internals._hdPickCover(g)).url, ICON);
 });
 
 test('Ч3: неизвестный источник _coverSrc оставляет icon без загрузок и поиска', async () => {

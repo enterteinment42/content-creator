@@ -2080,7 +2080,7 @@ function _hdDoublePackMatches(title, matched){
 }
 // Отображаемое название сохраняет сведения об издании и играх в сборнике.
 // Проверки издания и Double Pack (бывшие FORK-1/2 карточки N-77) включены всегда:
-// их получает только IGDB-поиск для игры без _coverSrc, когда магазин не дал исходник.
+// Их применяем к обычному поиску и при проверке прежней обложки Double Pack.
 function _hdAcceptCandidate(title, q, j){
   const matchingDoublePack=!!(j?.cover && j.confidence==='low'
     && _hdDoublePackMatches(title,j.matched));
@@ -2113,15 +2113,16 @@ async function _hdCoverSearch(title, opts){
     const row={q,confidence:lastConf,matched:lastMatched,cover:!!(j&&j.cover)};
     if(j&&j.error) row.error=j.error;
     tries.push(row);
-    if(_hdAcceptCandidate(title,q,j)){
-      jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
+    const accepted=o.requireDoublePack?(j?.cover&&_hdDoublePackMatches(title,j.matched)):_hdAcceptCandidate(title,q,j);
+    if(accepted){
+      if(o.reportMatch!==false) jEvent('hd_ok',{title,q,confidence:j.confidence,matched:j.matched||null});
       const big=j.cover.replace(/\/t_[a-z0-9_]+\//,'/t_1080p/');
-      return {url:`${API}/igdb/img?url=${encodeURIComponent(big)}`,tries};
+      return {url:`${API}/igdb/img?url=${encodeURIComponent(big)}`,coverSrc:j.cover,tries};
     }
   }
   // Тихая деградация до мыльной 264px-обложки из снапшота: до журнала этого не
   // было видно вообще — ни какие игры страдают, ни почему матч не прошёл.
-  jEvent('hd_miss',{title,q:lastQ,confidence:lastConf,matched:lastMatched});
+  if(o.reportMiss!==false) jEvent('hd_miss',{title,q:lastQ,confidence:lastConf,matched:lastMatched});
   return {url:null,tries};
 }
 async function _hdCoverUrl(title){
@@ -2191,13 +2192,33 @@ function _hdLoadImage(url,timeoutMs=8000){
     img.src=url;
   });
 }
-// Рисуем на маленький canvas (16×16) и читаем пиксели. Tainted canvas / битый файл → null.
+// Усредняем области сами: при сжатии сразу до 16×16 браузеры могут выбирать разные пиксели.
 function _hdPixels(img){
+  const size=16;
+  const scale=Math.min(1,1024/Math.max(img.naturalWidth,img.naturalHeight));
+  const w=Math.max(size,Math.round(img.naturalWidth*scale));
+  const h=Math.max(size,Math.round(img.naturalHeight*scale));
   try{
-    const c=document.createElement('canvas'); c.width=16; c.height=16;
-    const x=c.getContext('2d'); if(!x) return null;
-    x.drawImage(img,0,0,16,16);
-    return x.getImageData(0,0,16,16);
+    const c=document.createElement('canvas'); c.width=w; c.height=h;
+    const ctx=c.getContext('2d'); if(!ctx) return null;
+    ctx.drawImage(img,0,0,w,h);
+    const src=ctx.getImageData(0,0,w,h).data;
+    const data=new Uint8ClampedArray(size*size*4);
+    for(let y=0;y<size;y++){
+      const top=Math.floor(y*h/size), bottom=Math.floor((y+1)*h/size);
+      for(let x=0;x<size;x++){
+        const left=Math.floor(x*w/size), right=Math.floor((x+1)*w/size);
+        let r=0,g=0,b=0;
+        for(let row=top;row<bottom;row++){
+          for(let col=left,i=(row*w+left)*4;col<right;col++,i+=4){
+            r+=src[i]; g+=src[i+1]; b+=src[i+2];
+          }
+        }
+        const n=(bottom-top)*(right-left), i=(y*size+x)*4;
+        data[i]=r/n; data[i+1]=g/n; data[i+2]=b/n; data[i+3]=255;
+      }
+    }
+    return {data,width:size,height:size};
   }catch(e){ return null; }
 }
 // Грубый отпечаток: средний хэш (aHash), горизонтальный dHash, яркость по пикселям,
@@ -2288,6 +2309,45 @@ async function _hdSourceCover(icon,coverSrc,timeoutMs=8000,iconImg=null){
   const fullImg=await _hdLoadImage(fullUrl,timeoutMs);
   if(!fullImg) return {url:null,reason:'hd-load',kind:info.kind,metrics};
   return {url:fullUrl,img:fullImg,reason:'source',kind:info.kind,metrics};
+}
+// Если в каталоге устарел исходник, ищем то же изображение среди обложек Sony.
+async function _hdFindPsCover(title,icon,timeoutMs,iconImg,allowOfficial){
+  if(!title||!icon) return null;
+  try{
+    const signal=typeof AbortSignal!=='undefined'&&AbortSignal.timeout?AbortSignal.timeout(15000):undefined;
+    const response=await fetch(`${API}/price-lookup/api/cover?name=${encodeURIComponent(title)}`,{signal});
+    if(!response.ok) return null;
+    const data=await response.json();
+    const titleKey=_hdNorm(title);
+    const candidates=(data.candidates||[]).filter(c=>_hdSourceInfo(c.coverUrl)?.kind==='ps');
+    candidates.sort((a,b)=>Number(_hdNorm(b.name)===titleKey)-Number(_hdNorm(a.name)===titleKey));
+    if(!candidates.length) return null;
+    const thumb=iconImg||await _hdLoadImage(_safeImgUrl(icon),timeoutMs);
+    if(!thumb) return null;
+    const match=async c=>{
+      const r=await _hdSourceCover(icon,c.coverUrl,timeoutMs,thumb);
+      if(!r.img||r.img.naturalWidth<=thumb.naturalWidth||r.img.naturalHeight<=thumb.naturalHeight) return null;
+      return {...r,reason:'ps-store-search',coverSrc:c.coverUrl};
+    };
+    const exact=_hdNorm(candidates[0].name)===titleKey;
+    if(exact){
+      const preferred=await match(candidates[0]);
+      if(preferred)return preferred;
+    }
+    const results=await Promise.all(candidates.slice(exact?1:0,4).map(match));
+    const matched=results.find(Boolean);
+    if(matched) return matched;
+    // У точного издания может быть другой официальный арт. Ручную обложку магазина так не меняем.
+    if(!exact||!allowOfficial) return null;
+    const coverSrc=candidates[0].coverUrl;
+    for(const width of [1080,720]){
+      const url=_safeImgUrl(_hdSourceAt(coverSrc,width));
+      const img=await _hdLoadImage(url,timeoutMs);
+      if(img&&Math.max(img.naturalWidth,img.naturalHeight)>=720)
+        return {url,img,coverSrc,kind:'ps',reason:'ps-store-edition'};
+    }
+    return null;
+  }catch(e){return null;}
 }
 // ── Ручной выбор обложки: отдельная запись localStorage ──────
 // Владелец один раз заменил обложку игры в коллаже или сторис — этот выбор должен пережить
@@ -2398,9 +2458,11 @@ function _coverChoiceClear(g,explicitKey){
 //   2) есть _coverSrc — HD того же источника (IGDB t_1080p / PS Store w=1080) только после
 //      совпадения отпечатка с icon и успешной загрузки. Для известных устаревших IGDB-адресов
 //      сначала сверяем с icon проверенный адрес PS Store.
-//      Если подходящий исходник не загрузился, оставляем icon (featuredImg — только если icon нет);
+//      При несовпадении ищем совпадающий Double Pack в IGDB и обложки в PS Store.
+//      Точный товар PS Store может дать другой официальный арт для обложки без ручного замка.
+//      Если подходящей нет, оставляем icon (featuredImg — только если icon нет);
 //   3) _coverSrc нет — прежний поиск IGDB (_hdQueries по _displayTitle) с проверками издания
-//      и Double Pack N-77, включёнными явно (для старых вызовов они по-прежнему выключены).
+//      и Double Pack N-77. После промаха в IGDB проверяем обложки из поиска PS Store.
 // Результат: {url, img, reason, source, base, title, kind, metrics, tries, coverSrc}.
 // url готов к <img src>; img — уже загруженный Image, если он есть (HD), иначе null.
 // iconImg — icon, который превью уже загрузило (коллаж: loadImgEl, сторис: _stLoadImgs),
@@ -2417,6 +2479,7 @@ async function _hdPickCover(g, opts){
   const coverSrc=pick('coverSrc',(g&&g._coverSrc)||'');
   const custom=!!pick('custom',!!(g&&g._custom));
   const replaced=!!pick('replaced',!!(g&&g._replaced));
+  const manualIcon=!!pick('manualIcon',!!(g&&g._manualIcon));
   const title=pick('title',(g&&g.title)||'');
   const displayTitle=pick('displayTitle',_displayTitle(title));
   const currentUrl=pick('currentUrl',null);
@@ -2449,9 +2512,17 @@ async function _hdPickCover(g, opts){
     _imgFail(stage,saved.url,{title:displayTitle,hd:true,reason:'saved-load'});
   }
   const finish=res=>{ if(savedFailed) res.savedFailed=true; return res; };
+  const iconImg=pick('iconImg',null);
+  const useFallback=(asset,tries)=>{
+    jEvent('hd_ok',{title:displayTitle,source:asset.reason,kind:asset.kind,reason:asset.reason});
+    return finish({...asset,source:'source',base:baseUrl,title:displayTitle,tries});
+  };
+  const psFallback=async tries=>{
+    const ps=await _hdFindPsCover(title,icon,timeoutMs,iconImg,!manualIcon);
+    return ps?useFallback(ps,tries):null;
+  };
   if(coverSrc){
     let res=null, psResult=null;
-    const iconImg=pick('iconImg',null);
     const psSrc=_HD_PS_REPLACEMENTS.get(coverSrc);
     try{
       // Подтверждённый источник должен работать даже при недоступности старого IGDB-адреса.
@@ -2464,7 +2535,21 @@ async function _hdPickCover(g, opts){
         title:displayTitle,coverSrc:psResult?.url?psSrc:coverSrc,kind:res.kind||null,metrics:res.metrics||null,tries:[]});
     }
     const reason=(res&&res.reason)||'source-miss';
-    jEvent('hd_miss',{title:displayTitle,source:'coverSrc',reason,kind:(res&&res.kind)||null});
+    if(reason==='aspect'||reason==='mismatch'||reason==='compare-load'||reason==='hd-load'){
+      if(displayTitle.includes('+')&&icon){
+        const pack=await _hdCoverSearch(displayTitle,{search:pick('search',null),requireDoublePack:true,
+          reportMatch:false,reportMiss:false});
+        const src=pack.coverSrc;
+        if(src&&src!==coverSrc&&_hdSourceInfo(src)?.kind==='igdb'){
+          const same=await _hdSourceCover(icon,src,timeoutMs,iconImg);
+          if(same.url) return useFallback({...same,coverSrc:src,reason:'igdb-double-pack'},pack.tries);
+        }
+      }
+      const ps=await psFallback([]);
+      if(ps) return ps;
+    }
+    jEvent('hd_miss',{title:displayTitle,source:'coverSrc',reason,kind:(res&&res.kind)||null,
+      ...(psResult?{psReason:psResult.reason}:{})});
     if(psResult?.reason==='compare-load'||psResult?.reason==='hd-load'){
       _imgFail(stage,psSrc,{title:displayTitle,hd:true,reason:psResult.reason});
     }
@@ -2479,9 +2564,15 @@ async function _hdPickCover(g, opts){
   // Ветка игры без исходника магазина: IGDB-поиск с всегда включёнными проверками
   // издания и Double Pack; аудит может подставить свой retry-обработчик search,
   // алгоритм выбора остаётся один и тот же.
-  const found=await _hdCoverSearch(displayTitle,{search:pick('search',null)});
+  const found=await _hdCoverSearch(displayTitle,{search:pick('search',null),reportMiss:false});
   const tries=found.tries||[];
-  if(!found.url) return finish(Object.assign({},base,{reason:'search-miss',source:'icon',tries}));
+  if(!found.url){
+    const ps=await psFallback(tries);
+    if(ps) return ps;
+    const last=tries[tries.length-1];
+    jEvent('hd_miss',{title:displayTitle,q:last?.q||null,confidence:last?.confidence||null,matched:last?.matched||null});
+    return finish({...base,reason:'search-miss',tries});
+  }
   // HD из поиска меняем только после успешной загрузки: не доехал — остаётся icon.
   const hdImg=await _hdLoadImage(found.url,timeoutMs);
   if(!hdImg){
@@ -2534,7 +2625,7 @@ function _covStill(list,slot,ver){
 // ключ — устойчивый _gameMatchKey: и то и другое не зависит от индекса и подписи в кадре.
 function _coverMeta(g){
   g=g||{};
-  return {icon:g.icon||'',featured:g.featuredImg||'',coverSrc:g._coverSrc||'',
+  return {icon:g.icon||'',featured:g.featuredImg||'',coverSrc:g._coverSrc||'',manualIcon:!!g._manualIcon,
     title:g.title||'',matchKey:_coverChoiceKey(g),platform:g._platform||'',key:g.key||''};
 }
 let collageCovers=[];
@@ -2607,7 +2698,7 @@ async function _collageUpgradeSlot(slot){
   const meta=ready._cover||{};
   let res=null;
   try{
-    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,manualIcon:meta.manualIcon,
       title:meta.title,displayTitle:ready.title,custom:!!ready.custom,replaced:!!ready._replaced,
       currentUrl:ready.img,iconImg:ready.imgEl||null,matchKey:meta.matchKey,stage:'collage_preview'});
   }catch(e){ jError('collage_hd',e.message,{title:ready.title}); return; }
@@ -3226,7 +3317,7 @@ function _stRelinkSlots(){
     if(!s._replaced){
       const meta=_coverMeta(g), old=s._cover||{};
       if(old.icon!==meta.icon||old.featured!==meta.featured||old.coverSrc!==meta.coverSrc||
-         old.title!==meta.title||old.platform!==meta.platform||old.key!==meta.key){
+         old.manualIcon!==meta.manualIcon||old.title!==meta.title||old.platform!==meta.platform||old.key!==meta.key){
         s._cover=meta; s._hdDone=false;
       }
     }
@@ -4424,16 +4515,24 @@ function closeStory(){
 // переставляет сами объекты, поэтому ответ вернётся к той же игре. _ver слот поднимает при
 // ручной замене/сбросе/переоткрытии — поздний ответ не перетрёт более новую картинку.
 // imgUrl меняем на HD только после загрузки: не доехал — в слоте остаётся лёгкая обложка.
-async function _stUpgradeSlotHD(i){
-  const g=_stG[i];if(!g||g._hdDone||g.custom)return;
+function _stUpgradeSlotHD(i){
+  const g=_stG[i];if(!g||g.custom||g._replaced)return;
+  if(g._hdDone)return g._hdPending;
   g._hdDone=true;
+  const pending=_stLoadSlotHD(g).finally(()=>{
+    if(g._hdPending===pending) g._hdPending=null;
+  });
+  g._hdPending=pending;
+  return pending;
+}
+async function _stLoadSlotHD(g){
   const ver=g._ver||0;
   try{ await _covAwaitIcon(g); }catch(e){}
   if(_stG.indexOf(g)<0) return;
   const meta=g._cover||{};
   let res=null;
   try{
-    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+    res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,manualIcon:meta.manualIcon,
       title:meta.title||g.title,displayTitle:g.title,custom:!!g.custom,replaced:!!g._replaced,
       currentUrl:g.imgUrl,iconImg:g.imgEl||null,matchKey:meta.matchKey,stage:'story_preview'});
   }catch(e){ jError('story_hd',e.message,{title:g.title}); return; }
@@ -5059,18 +5158,44 @@ function _stTplNeon(){
   if(_stDescOn&&_stShortDescs[_stDK(g)])_stDrawDescZone(ctx,0,dY,cw-(_stDescHitsQr(ctx,g,dY,qr.top,qr.bot,cw)?qr.res:0),g);
   qr.draw();
 }
-function downloadStory(){
+async function downloadStory(){
   showToast('Подготовка...');
-  document.fonts.ready.then(()=>{
-  // Свежие копии обложек и логотипов грузятся в свои Map и подставляются только на время синхронной
-  // отрисовки (как _collExportImgs у коллажа): выбор в пикере во время экспорта не откатывается.
+  const slots=_stG;
+  const shown=Math.min(_stGameCount,slots.length,3);
+  const pending=slots.slice(0,shown).map((g,i)=>_stUpgradeSlotHD(i)).filter(Boolean);
+  let waitTimer;
+  try{
+    await Promise.all([document.fonts.ready,pending.length?Promise.race([
+      Promise.allSettled(pending),
+      new Promise(resolve=>{waitTimer=setTimeout(resolve,15000);})
+    ]):null]);
+  }finally{clearTimeout(waitTimer);}
+  if(slots!==_stG||!document.getElementById('story-modal').classList.contains('open'))return;
+  // Для экспорта используем уже загруженные обложки. Недостающие подставляем только
+  // на время отрисовки, чтобы выбор в пикере во время экспорта не откатывался.
   const freshG=new Map(),freshEls=new Map();const tasks=[];let _failed=0;const _shownN=Math.min(_stGameCount,3);
-  _stG.forEach((g,idx)=>tasks.push(new Promise(resolve=>{if(!g.imgUrl){resolve();return;}const img=new Image();const isData=g.imgUrl.startsWith('data:');if(!isData)img.crossOrigin='anonymous';img.onload=()=>{freshG.set(g,img);resolve();};img.onerror=()=>{freshG.set(g,null);if(idx<_shownN)_failed++;_imgFail('story_export',g.imgUrl,{title:g.title});resolve();};img.src=isData?g.imgUrl:g.imgUrl+(g.imgUrl.includes('?')?'&':'?')+'_st='+Date.now();})));
+  _stG.forEach((g,idx)=>{
+    if(!g.imgUrl)return;
+    if(g.imgEl?.naturalWidth&&g.imgEl.src===g.imgUrl){freshG.set(g,g.imgEl);return;}
+    tasks.push(new Promise(resolve=>{
+      const img=new Image(),url=g.imgUrl,isData=url.startsWith('data:');
+      if(!isData)img.crossOrigin='anonymous';
+      img.onload=()=>{freshG.set(g,img);resolve();};
+      img.onerror=()=>{
+        freshG.set(g,null);
+        if(idx<_shownN)_failed++;
+        _imgFail('story_export',url,{title:g.title});
+        resolve();
+      };
+      img.src=isData?url:url+(url.includes('?')?'&':'?')+'_st='+Date.now();
+    }));
+  });
   if(_stMode==='editor')_stEls.filter(el=>(el.type==='logo'||el.type==='qr')&&el.logoUrl).forEach(el=>tasks.push(new Promise(resolve=>{const img=new Image();const isData=el.logoUrl.startsWith('data:');if(!isData)img.crossOrigin='anonymous';img.onload=()=>{freshEls.set(el,img);resolve();};img.onerror=()=>{freshEls.set(el,null);resolve();};img.src=isData?el.logoUrl:el.logoUrl+(el.logoUrl.includes('?')?'&':'?')+'_st='+Date.now();})));
   else if(_stLogoUrl&&_stLogoPos!=='none')tasks.push(new Promise(resolve=>{const img=new Image();const isData=_stLogoUrl.startsWith('data:');if(!isData)img.crossOrigin='anonymous';img.onload=()=>{_stLogoImg=img;resolve();};img.onerror=resolve;img.src=isData?_stLogoUrl:_stLogoUrl+((_stLogoUrl.includes('?')?'&':'?')+'_st='+Date.now());}));
   // QR-коды шаблона: без предзагрузки в PNG уедет сторис без кода (ленивая загрузка не успеет)
   if(_stMode==='templates')tasks.push(_stQrEnsure(_stG.slice(0,_shownN)));
-  Promise.all(tasks).then(()=>{
+  return Promise.all(tasks).then(()=>{
+    if(slots!==_stG||!document.getElementById('story-modal').classList.contains('open'))return;
     const off=document.createElement('canvas');off.width=STORY_W;off.height=STORY_H;
     const prevCanvas=_stCanvas,prevCtx=_stCtx,prevSel=_stSel;
     const keepG=_stG.map(g=>g.imgEl),keepEls=_stEls.map(el=>el.imgEl);
@@ -5092,7 +5217,6 @@ function downloadStory(){
       jEvent('published',Object.assign({kind:'story',file:'story.png',w:STORY_W,h:STORY_H,
         failedCovers:_failed,decisionMin:_jMinutes()},_jStoryState()));
     }catch(err){ jError('story_export',err.message); showToast('Ошибка: '+err.message); }
-  });
   });
 }
 // Состояние сторис на момент экспорта: по нему постфактум видно, какие шаблоны и
@@ -5148,7 +5272,7 @@ async function downloadStoryBatch(){
     let pick=null;
     if(!entry.custom){
       try{
-        pick=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,
+        pick=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,manualIcon:meta.manualIcon,
           title:meta.title||entry.title,displayTitle:entry.title,custom:false,
           currentUrl:entry.imgUrl,matchKey:meta.matchKey,stage:'story_batch'});
       }catch(e){ jError('story_batch_hd',e.message,{title:entry.title}); }
