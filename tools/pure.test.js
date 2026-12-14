@@ -1068,6 +1068,24 @@ test('Ч3: другой арт PS Store подходит только точно
   assert.equal((await internals._hdPickCover(g)).url, ICON);
 });
 
+test('Ч3: официальный арт PS Store не уменьшает исходную обложку', async () => {
+  const cmp = proxied(internals._hdSourceAt(PS_SRC, 300));
+  sourceBrowser({
+    patterns: {
+      [proxied(IGDB_SRC)]: makePixels({ plate: [200, 145, 45] }),
+      [cmp]: makePixels({ bg: 90 }),
+    },
+    fetchHandler: () => ({ ok: true, json: async () => ({ candidates: [
+      { name: 'Game: Complete Edition', coverUrl: PS_SRC },
+    ] }) }),
+    width: (src) => src === ICON ? 1024 : src === cmp ? 370 : 764,
+    height: (src) => src === ICON ? 1024 : src === cmp ? 370 : 764,
+  });
+  const res = await internals._hdPickCover({ title: 'Game: Complete Edition', icon: ICON, _coverSrc: IGDB_SRC });
+  assert.equal(res.source, 'icon');
+  assert.equal(res.url, ICON);
+});
+
 test('Ч3: неизвестный источник _coverSrc оставляет icon без загрузок и поиска', async () => {
   const b = sourceBrowser();
   let searchCalls = 0;
@@ -1573,6 +1591,26 @@ test('Ч5: ручная замена во время HD побеждает по�
   }
 });
 
+test('Ч5: ручной замок из обновлённого каталога отменяет ожидающий HD', async () => {
+  installBrowser();
+  stubUi();
+  evaluate(`globalThis.__pickOriginal = _hdPickCover;
+    _hdPickCover = function() { return new Promise(res => { globalThis.__pickResolve = res; }); };`);
+  try {
+    setStorySlots([storySlot()]);
+    const pending = internals._stUpgradeSlotHD(0);
+    await waitFor(() => typeof evaluate('globalThis.__pickResolve') === 'function');
+    await withGames([{ ...BF6, icon: ICON, _manualIcon: true }], () => evaluate('_stRelinkSlots()'));
+    assert.equal(evaluate('_stG[0]._cover.manualIcon'), true);
+    evaluate("__pickResolve({ url: 'https://cdn.test/hd-old.jpg', img: {} })");
+    await pending;
+    assert.equal(evaluate('_stG[0].imgUrl'), ICON);
+  } finally {
+    evaluate('_hdPickCover = globalThis.__pickOriginal; delete globalThis.__pickOriginal; delete globalThis.__pickResolve;');
+    restoreUi();
+  }
+});
+
 test('Ч5: закрытие/переоткрытие окна отменяет поздний ответ', async () => {
   installBrowser({ imageOptions: { load: () => 'load' } });
   stubUi();
@@ -1711,6 +1749,35 @@ function restoreBatchUi() {
     _stQrMissing = globalThis.__batchUi.qrMissing; _stRedrawCurrent = globalThis.__batchUi.redraw;
     showToast = globalThis.__batchUi.toast; delete globalThis.__batchUi;`);
 }
+
+test('Скачивание сторис ждёт HD слота, вынесенного на первое место во время подготовки', async () => {
+  const b = installBrowser();
+  b.document._elements.set('story-modal', { classList: { contains: () => true } });
+  stubUi();
+  stubBatchUi();
+  evaluate(`globalThis.__pickOriginal = _hdPickCover; globalThis.__pendingCovers = {};
+    _stGameCount = 1;
+    _hdPickCover = (g, o) => new Promise(resolve => { __pendingCovers[o.title] = resolve; });`);
+  try {
+    setStorySlots([storySlot(), storySlot({ title: 'Far Cry 5', _cover: { icon: ICON, title: 'Far Cry 5' } })]);
+    const exportPending = evaluate('downloadStory()');
+    await waitFor(() => evaluate('Boolean(__pendingCovers["Battlefield 6"])'));
+    evaluate(`[_stG[0], _stG[1]] = [_stG[1], _stG[0]];
+      __pendingCovers["Battlefield 6"]({ url: 'https://cdn.test/hd-bf6.jpg', img: {} });`);
+    await waitFor(() => evaluate('Boolean(__pendingCovers["Far Cry 5"])'));
+    assert.equal(evaluate('__batchClicks'), 0);
+    const hd = 'https://cdn.test/hd-fc5.jpg';
+    evaluate(`__pendingCovers["Far Cry 5"]({ url: ${JSON.stringify(hd)},
+      img: { src: ${JSON.stringify(hd)}, naturalWidth: 810, naturalHeight: 1080 } });`);
+    await exportPending;
+    assert.equal(evaluate('__batchClicks'), 1);
+    assert.equal(evaluate('__batchSeen[0][0].imgUrl'), hd);
+  } finally {
+    evaluate('_hdPickCover = globalThis.__pickOriginal; delete globalThis.__pickOriginal; delete globalThis.__pendingCovers;');
+    restoreBatchUi();
+    restoreUi();
+  }
+});
 
 test('Ч7: пакет сторис читает сохранённую ссылку и продолжает после сбоя', async () => {
   const BAD = 'https://api.poigraem.shop/image/covers/broken-bf6.jpg';

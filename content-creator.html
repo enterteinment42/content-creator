@@ -2343,7 +2343,9 @@ async function _hdFindPsCover(title,icon,timeoutMs,iconImg,allowOfficial){
     for(const width of [1080,720]){
       const url=_safeImgUrl(_hdSourceAt(coverSrc,width));
       const img=await _hdLoadImage(url,timeoutMs);
-      if(img&&Math.max(img.naturalWidth,img.naturalHeight)>=720)
+      if(img&&Math.max(img.naturalWidth,img.naturalHeight)>=720
+         &&img.naturalWidth>=thumb.naturalWidth&&img.naturalHeight>=thumb.naturalHeight
+         &&(img.naturalWidth>thumb.naturalWidth||img.naturalHeight>thumb.naturalHeight))
         return {url,img,coverSrc,kind:'ps',reason:'ps-store-edition'};
     }
     return null;
@@ -3318,7 +3320,7 @@ function _stRelinkSlots(){
       const meta=_coverMeta(g), old=s._cover||{};
       if(old.icon!==meta.icon||old.featured!==meta.featured||old.coverSrc!==meta.coverSrc||
          old.manualIcon!==meta.manualIcon||old.title!==meta.title||old.platform!==meta.platform||old.key!==meta.key){
-        s._cover=meta; s._hdDone=false;
+        _covBump(s); s._cover=meta; s._hdDone=false;
       }
     }
     s._dupWarned=false;
@@ -4528,13 +4530,14 @@ function _stUpgradeSlotHD(i){
 async function _stLoadSlotHD(g){
   const ver=g._ver||0;
   try{ await _covAwaitIcon(g); }catch(e){}
-  if(_stG.indexOf(g)<0) return;
+  if(_stG.indexOf(g)<0||(g._ver||0)!==ver) return;
   const meta=g._cover||{};
+  const iconUrl=_safeImgUrl(_igdbOriginal(meta.icon));
   let res=null;
   try{
     res=await _hdPickCover(null,{icon:meta.icon,featuredImg:meta.featured,coverSrc:meta.coverSrc,manualIcon:meta.manualIcon,
       title:meta.title||g.title,displayTitle:g.title,custom:!!g.custom,replaced:!!g._replaced,
-      currentUrl:g.imgUrl,iconImg:g.imgEl||null,matchKey:meta.matchKey,stage:'story_preview'});
+      currentUrl:g.imgUrl,iconImg:g.imgUrl===iconUrl?g.imgEl:null,matchKey:meta.matchKey,stage:'story_preview'});
   }catch(e){ jError('story_hd',e.message,{title:g.title}); return; }
   if(_stG.indexOf(g)<0||(g._ver||0)!==ver) return;
   if(g._replaced) return;
@@ -5161,20 +5164,38 @@ function _stTplNeon(){
 async function downloadStory(){
   showToast('Подготовка...');
   const slots=_stG;
-  const shown=Math.min(_stGameCount,slots.length,3);
-  const pending=slots.slice(0,shown).map((g,i)=>_stUpgradeSlotHD(i)).filter(Boolean);
-  let waitTimer;
-  try{
-    await Promise.all([document.fonts.ready,pending.length?Promise.race([
-      Promise.allSettled(pending),
-      new Promise(resolve=>{waitTimer=setTimeout(resolve,15000);})
-    ]):null]);
-  }finally{clearTimeout(waitTimer);}
-  if(slots!==_stG||!document.getElementById('story-modal').classList.contains('open'))return;
+  const isOpen=()=>slots===_stG&&document.getElementById('story-modal').classList.contains('open');
+  const shownCount=()=>Math.min(_stGameCount,slots.length,3);
+  const deadline=Date.now()+15000;
+  await document.fonts.ready;
+  while(isOpen()){
+    const shown=slots.slice(0,shownCount());
+    const versions=shown.map(g=>g._ver), mode=_stMode;
+    const isCurrent=()=>isOpen()&&mode===_stMode&&shown.length===shownCount()
+      &&shown.every((g,i)=>g===slots[i]&&g._ver===versions[i]);
+    const pending=shown.map((g,i)=>_stUpgradeSlotHD(i)).filter(Boolean);
+    const remaining=deadline-Date.now();
+    if(pending.length&&remaining>0){
+      let timer;
+      try{
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise(resolve=>{timer=setTimeout(resolve,remaining);})
+        ]);
+      }finally{clearTimeout(timer);}
+    }
+    if(isCurrent()&&await _stExportStoryFrame(shown,isCurrent))return;
+    if(isOpen()&&Date.now()>=deadline){
+      showToast('Сторис изменилась во время подготовки. Скачай PNG ещё раз.');
+      return;
+    }
+  }
+}
+function _stExportStoryFrame(shown,isCurrent){
   // Для экспорта используем уже загруженные обложки. Недостающие подставляем только
   // на время отрисовки, чтобы выбор в пикере во время экспорта не откатывался.
-  const freshG=new Map(),freshEls=new Map();const tasks=[];let _failed=0;const _shownN=Math.min(_stGameCount,3);
-  _stG.forEach((g,idx)=>{
+  const freshG=new Map(),freshEls=new Map();const tasks=[];let _failed=0;
+  shown.forEach(g=>{
     if(!g.imgUrl)return;
     if(g.imgEl?.naturalWidth&&g.imgEl.src===g.imgUrl){freshG.set(g,g.imgEl);return;}
     tasks.push(new Promise(resolve=>{
@@ -5183,7 +5204,7 @@ async function downloadStory(){
       img.onload=()=>{freshG.set(g,img);resolve();};
       img.onerror=()=>{
         freshG.set(g,null);
-        if(idx<_shownN)_failed++;
+        _failed++;
         _imgFail('story_export',url,{title:g.title});
         resolve();
       };
@@ -5193,9 +5214,9 @@ async function downloadStory(){
   if(_stMode==='editor')_stEls.filter(el=>(el.type==='logo'||el.type==='qr')&&el.logoUrl).forEach(el=>tasks.push(new Promise(resolve=>{const img=new Image();const isData=el.logoUrl.startsWith('data:');if(!isData)img.crossOrigin='anonymous';img.onload=()=>{freshEls.set(el,img);resolve();};img.onerror=()=>{freshEls.set(el,null);resolve();};img.src=isData?el.logoUrl:el.logoUrl+(el.logoUrl.includes('?')?'&':'?')+'_st='+Date.now();})));
   else if(_stLogoUrl&&_stLogoPos!=='none')tasks.push(new Promise(resolve=>{const img=new Image();const isData=_stLogoUrl.startsWith('data:');if(!isData)img.crossOrigin='anonymous';img.onload=()=>{_stLogoImg=img;resolve();};img.onerror=resolve;img.src=isData?_stLogoUrl:_stLogoUrl+((_stLogoUrl.includes('?')?'&':'?')+'_st='+Date.now());}));
   // QR-коды шаблона: без предзагрузки в PNG уедет сторис без кода (ленивая загрузка не успеет)
-  if(_stMode==='templates')tasks.push(_stQrEnsure(_stG.slice(0,_shownN)));
+  if(_stMode==='templates')tasks.push(_stQrEnsure(shown));
   return Promise.all(tasks).then(()=>{
-    if(slots!==_stG||!document.getElementById('story-modal').classList.contains('open'))return;
+    if(!isCurrent())return false;
     const off=document.createElement('canvas');off.width=STORY_W;off.height=STORY_H;
     const prevCanvas=_stCanvas,prevCtx=_stCtx,prevSel=_stSel;
     const keepG=_stG.map(g=>g.imgEl),keepEls=_stEls.map(el=>el.imgEl);
@@ -5209,7 +5230,7 @@ async function downloadStory(){
     _stRedrawCurrent();
     try{
       const a=document.createElement('a');a.href=off.toDataURL('image/png');a.download='story.png';a.click();
-      const _qrMiss=_stMode==='templates'?_stQrMissing(_stG.slice(0,_shownN)):0;
+      const _qrMiss=_stMode==='templates'?_stQrMissing(shown):0;
       if(_failed)showToast('⚠️ '+_failed+' обл. не загрузилось — в файле заглушки');
       else if(_qrMiss)showToast('⚠️ QR не загрузился ('+_qrMiss+') — в файле его нет');
       _jExported=true;
@@ -5217,6 +5238,7 @@ async function downloadStory(){
       jEvent('published',Object.assign({kind:'story',file:'story.png',w:STORY_W,h:STORY_H,
         failedCovers:_failed,decisionMin:_jMinutes()},_jStoryState()));
     }catch(err){ jError('story_export',err.message); showToast('Ошибка: '+err.message); }
+    return true;
   });
 }
 // Состояние сторис на момент экспорта: по нему постфактум видно, какие шаблоны и
